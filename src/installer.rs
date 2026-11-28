@@ -409,7 +409,15 @@ pub fn ensure(
 /// written: the server reads it from [`POM_KEY_ENV`]. An instance named `pom`
 /// that this plugin did not create (another driver) is left alone, and every
 /// other field of the file is kept.
-pub fn register_pom(data: &Path, base_url: &str, model: Option<&str>) -> Result<(), String> {
+///
+/// `served` is what the gateway lists now (`None` when it could not be read).
+/// The instance carries no `catalog`: OpenMausBot's `openai` catalog keeps only
+/// OpenAI model names (`gpt-*`, `o1`...) and drops every model the POM serves,
+/// so an earlier `catalog: "openai"` is removed. The default model is the
+/// operator's while the gateway still serves it, and the first served model
+/// otherwise.
+pub fn register_pom(data: &Path, base_url: &str, served: Option<&[String]>) -> Result<(), String> {
+    let first = served.and_then(|models| models.first()).map(String::as_str);
     let url = base_url.trim_end_matches('/');
     if !url.starts_with("http://127.0.0.1:") && !url.starts_with("http://localhost:") {
         return Err("POM gateway must be loopback".into());
@@ -441,8 +449,18 @@ pub fn register_pom(data: &Path, base_url: &str, model: Option<&str>) -> Result<
                 .ok_or("Invalid POM instance")?;
             let mut changed = config.get("url").and_then(Value::as_str) != Some(url);
             config.insert("url".into(), json!(url));
-            if config.get("model").is_none() {
-                if let Some(model) = model {
+            if config.get("catalog").and_then(Value::as_str) == Some("openai") {
+                config.remove("catalog");
+                changed = true;
+            }
+            let current = config.get("model").and_then(Value::as_str);
+            let stale = match (current, served) {
+                (None, _) => true,
+                (Some(model), Some(models)) => !models.iter().any(|served| served == model),
+                (Some(_), None) => false,
+            };
+            if stale {
+                if let Some(model) = first {
                     config.insert("model".into(), json!(model));
                     changed = true;
                 }
@@ -453,8 +471,7 @@ pub fn register_pom(data: &Path, base_url: &str, model: Option<&str>) -> Result<
             let mut config = Map::new();
             config.insert("url".into(), json!(url));
             config.insert("apiKeyEnv".into(), json!(POM_KEY_ENV));
-            config.insert("catalog".into(), json!("openai"));
-            if let Some(model) = model {
+            if let Some(model) = first {
                 config.insert("model".into(), json!(model));
             }
             instances.insert(
@@ -478,8 +495,8 @@ pub fn register_pom(data: &Path, base_url: &str, model: Option<&str>) -> Result<
     fs::rename(&part, &path).map_err(|_| "Cannot publish OpenMausBot config".to_owned())
 }
 
-/// The first model the gateway lists, to seed the POM instance's default.
-pub fn first_gateway_model(base_url: &str, api_key: &str) -> Option<String> {
+/// The models the gateway lists now, in its order; `None` when it cannot be read.
+pub fn gateway_models(base_url: &str, api_key: &str) -> Option<Vec<String>> {
     let reply: Value = ureq::AgentBuilder::new()
         .timeout(Duration::from_secs(5))
         .try_proxy_from_env(false)
@@ -490,10 +507,13 @@ pub fn first_gateway_model(base_url: &str, api_key: &str) -> Option<String> {
         .ok()?
         .into_json()
         .ok()?;
-    reply["data"]
-        .as_array()?
-        .iter()
-        .find_map(|model| model["id"].as_str().map(str::to_owned))
+    Some(
+        reply["data"]
+            .as_array()?
+            .iter()
+            .filter_map(|model| model["id"].as_str().map(str::to_owned))
+            .collect(),
+    )
 }
 
 #[cfg(test)]
@@ -566,7 +586,13 @@ mod tests {
         )
         .unwrap();
         assert!(register_pom(&data, "http://10.0.0.1:8080/v1", None).is_err());
-        register_pom(&data, "http://127.0.0.1:8080/v1/", Some("org/model")).unwrap();
+        let served = |models: &[&str]| models.iter().map(|m| m.to_string()).collect::<Vec<_>>();
+        register_pom(
+            &data,
+            "http://127.0.0.1:8080/v1/",
+            Some(&served(&["org/model"])),
+        )
+        .unwrap();
         let config: Value =
             serde_json::from_str(&fs::read_to_string(data.join("config.json")).unwrap()).unwrap();
         assert_eq!(config["theme"], "dark");
@@ -576,10 +602,20 @@ mod tests {
         assert_eq!(pom["config"]["url"], "http://127.0.0.1:8080/v1");
         assert_eq!(pom["config"]["apiKeyEnv"], POM_KEY_ENV);
         assert_eq!(pom["config"]["model"], "org/model");
+        assert!(
+            pom["config"]["catalog"].is_null(),
+            "the openai catalog drops POM models"
+        );
         assert!(pom["environment"].is_null());
 
-        // A new gateway port moves the URL; the operator's model choice stays.
-        register_pom(&data, "http://127.0.0.1:9090/v1", Some("other")).unwrap();
+        // A new gateway port moves the URL; the operator's model choice stays
+        // while the gateway still serves it.
+        register_pom(
+            &data,
+            "http://127.0.0.1:9090/v1",
+            Some(&served(&["other", "org/model"])),
+        )
+        .unwrap();
         let config: Value =
             serde_json::from_str(&fs::read_to_string(data.join("config.json")).unwrap()).unwrap();
         assert_eq!(
@@ -587,6 +623,28 @@ mod tests {
             "http://127.0.0.1:9090/v1"
         );
         assert_eq!(config["instances"]["pom"]["config"]["model"], "org/model");
+
+        // A gateway that cannot be read keeps the choice too.
+        register_pom(&data, "http://127.0.0.1:9090/v1", None).unwrap();
+        let config: Value =
+            serde_json::from_str(&fs::read_to_string(data.join("config.json")).unwrap()).unwrap();
+        assert_eq!(config["instances"]["pom"]["config"]["model"], "org/model");
+
+        // A model the gateway no longer serves gives way to the first served one,
+        // and an earlier install's openai catalog is removed.
+        let mut config = config;
+        config["instances"]["pom"]["config"]["catalog"] = json!("openai");
+        fs::write(data.join("config.json"), config.to_string()).unwrap();
+        register_pom(
+            &data,
+            "http://127.0.0.1:9090/v1",
+            Some(&served(&["new", "other"])),
+        )
+        .unwrap();
+        let config: Value =
+            serde_json::from_str(&fs::read_to_string(data.join("config.json")).unwrap()).unwrap();
+        assert_eq!(config["instances"]["pom"]["config"]["model"], "new");
+        assert!(config["instances"]["pom"]["config"]["catalog"].is_null());
 
         // An instance named `pom` that is not ours is left alone.
         fs::write(

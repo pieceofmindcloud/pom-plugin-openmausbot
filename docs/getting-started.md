@@ -9,7 +9,7 @@ Open **OpenMausBot** in the POM sidebar. The first visit installs it by itself, 
 
 ## Models
 
-The plugin adds an engine named **POM** to OpenMausBot (an OpenAI-compatible instance in its `config.json`) that points at this node's own `/v1`, and it picks the first deployed model as the default. Choose it in a bot's model picker or during OpenMausBot's onboarding ("Other ways to connect"). The node's gateway key is handed to the server in its environment and is never written to disk. Other engines (Claude, ChatGPT/Codex, OpenCode and the rest) stay available in OpenMausBot's own settings.
+The plugin adds an engine named **POM** to OpenMausBot (an OpenAI-compatible instance in its `config.json`) that points at this node's own `/v1`, and lists every model the node serves. Each time OpenMausBot starts it checks the default: a model the node no longer serves gives way to the first deployed one. Use **Refresh models** in OpenMausBot after deploying a new model. Choose it in a bot's model picker or during OpenMausBot's onboarding ("Other ways to connect"). The node's gateway key is handed to the server in its environment and is never written to disk. Other engines (Claude, ChatGPT/Codex, OpenCode and the rest) stay available in OpenMausBot's own settings.
 
 ## Access and safety
 

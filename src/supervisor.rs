@@ -278,8 +278,8 @@ impl Supervisor {
         let gateway = self.context.lock().unwrap().gateway.clone();
         if let Some(gateway) = &gateway {
             report(Step::Connect, None);
-            let model = installer::first_gateway_model(&gateway.openai_base_url, &gateway.api_key);
-            installer::register_pom(&data, &gateway.openai_base_url, model.as_deref())?;
+            let served = installer::gateway_models(&gateway.openai_base_url, &gateway.api_key);
+            installer::register_pom(&data, &gateway.openai_base_url, served.as_deref())?;
         }
 
         self.set("starting", "Starting OpenMausBot");
