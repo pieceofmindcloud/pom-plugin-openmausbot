@@ -4,5 +4,10 @@
   "plugin_abi": 1,
   "feature_set": [
     "openmausbot.core"
-  ]
+  ],
+  "sandbox": {
+    "network": "internet",
+    "listen": "loopback",
+    "gpu": false
+  }
 }
