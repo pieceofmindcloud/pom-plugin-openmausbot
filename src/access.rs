@@ -70,10 +70,7 @@ impl Access {
             return Err("phone access settings must be an object".into());
         }
         if let Some(way) = value.get("way") {
-            access.way = way
-                .as_str()
-                .and_then(Way::parse)
-                .ok_or("unknown way in")?;
+            access.way = way.as_str().and_then(Way::parse).ok_or("unknown way in")?;
         }
         if let Some(lan) = value.get("lan") {
             access.lan = lan.as_bool().ok_or("lan must be true or false")?;
@@ -130,9 +127,8 @@ pub fn tunnel_account_saved(data: &Path) -> bool {
 /// `--tailscale` needs the `tailscale` command, signed in, on this machine.
 pub fn tailscale_installed() -> bool {
     std::env::var_os("PATH").is_some_and(|path| {
-        std::env::split_paths(&path).any(|dir| {
-            dir.join("tailscale").is_file() || dir.join("tailscale.exe").is_file()
-        })
+        std::env::split_paths(&path)
+            .any(|dir| dir.join("tailscale").is_file() || dir.join("tailscale.exe").is_file())
     })
 }
 

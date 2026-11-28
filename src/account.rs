@@ -120,7 +120,10 @@ impl Login {
     }
 
     pub fn code(&self, code: &str) -> Result<(), String> {
-        let code: String = code.chars().filter(|c| !c.is_whitespace() && *c != '-').collect();
+        let code: String = code
+            .chars()
+            .filter(|c| !c.is_whitespace() && *c != '-')
+            .collect();
         if code.len() != 8 || !code.chars().all(|c| c.is_ascii_digit()) {
             return Err("The code from the email has 8 digits".into());
         }
@@ -169,8 +172,14 @@ fn run(
     let report = Arc::new(report);
     let last = Arc::new(Mutex::new(String::new()));
     let readers = [
-        child.stdout.take().map(|out| Box::new(out) as Box<dyn std::io::Read + Send>),
-        child.stderr.take().map(|err| Box::new(err) as Box<dyn std::io::Read + Send>),
+        child
+            .stdout
+            .take()
+            .map(|out| Box::new(out) as Box<dyn std::io::Read + Send>),
+        child
+            .stderr
+            .take()
+            .map(|err| Box::new(err) as Box<dyn std::io::Read + Send>),
     ]
     .into_iter()
     .flatten()
@@ -300,7 +309,10 @@ mod tests {
         let tmp = std::env::temp_dir();
         assert!(login.start("not-an-email", &tmp, &tmp, &tmp).is_err());
         assert!(login.code("1234").is_err());
-        assert_eq!(login.code("1234-5678"), Err("Ask for a new code first".into()));
+        assert_eq!(
+            login.code("1234-5678"),
+            Err("Ask for a new code first".into())
+        );
     }
 
     #[test]
@@ -344,6 +356,9 @@ mod tests {
 
     #[test]
     fn strips_terminal_colours() {
-        assert_eq!(strip_ansi("\u{1b}[31msign-in failed\u{1b}[0m"), "sign-in failed");
+        assert_eq!(
+            strip_ansi("\u{1b}[31msign-in failed\u{1b}[0m"),
+            "sign-in failed"
+        );
     }
 }
