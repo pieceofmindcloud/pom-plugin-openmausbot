@@ -311,7 +311,11 @@ fn extract_node(archive: &Path, base: &Path, artifact: Artifact) -> Result<(), S
 }
 
 /// The environment of every Node process this plugin starts: only what it needs.
-pub fn node_environment(command: &mut Command, base: &Path, home: &Path) {
+/// The cleared environment every Node child of this plugin gets: the pinned
+/// Node first on `PATH`, `HOME` in the data folder, and the system variables
+/// a process needs (`TMPDIR` included, which the sandbox points at the
+/// plugin's own temporary folder).
+pub fn node_env_pairs(base: &Path, home: &Path) -> Vec<(String, std::ffi::OsString)> {
     let bin = node_binary(base)
         .parent()
         .map(Path::to_path_buf)
@@ -319,14 +323,17 @@ pub fn node_environment(command: &mut Command, base: &Path, home: &Path) {
     let mut path =
         std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()).collect::<Vec<_>>();
     path.insert(0, bin);
-    command
-        .env_clear()
-        .env("PATH", std::env::join_paths(path).unwrap_or_default())
-        .env("HOME", home)
-        .env("npm_config_cache", base.join("npm-cache"))
-        .env("npm_config_update_notifier", "false")
-        .env("npm_config_fund", "false")
-        .env("npm_config_audit", "false");
+    let mut pairs: Vec<(String, std::ffi::OsString)> = vec![
+        (
+            "PATH".into(),
+            std::env::join_paths(path).unwrap_or_default(),
+        ),
+        ("HOME".into(), home.into()),
+        ("npm_config_cache".into(), base.join("npm-cache").into()),
+        ("npm_config_update_notifier".into(), "false".into()),
+        ("npm_config_fund".into(), "false".into()),
+        ("npm_config_audit".into(), "false".into()),
+    ];
     for name in [
         "LANG",
         "LC_ALL",
@@ -344,9 +351,14 @@ pub fn node_environment(command: &mut Command, base: &Path, home: &Path) {
         "COMSPEC",
     ] {
         if let Some(value) = std::env::var_os(name) {
-            command.env(name, value);
+            pairs.push((name.into(), value));
         }
     }
+    pairs
+}
+
+pub fn node_environment(command: &mut Command, base: &Path, home: &Path) {
+    command.env_clear().envs(node_env_pairs(base, home));
     #[cfg(windows)]
     command.env("USERPROFILE", home);
 }
@@ -495,6 +507,77 @@ pub fn register_pom(data: &Path, base_url: &str, served: Option<&[String]>) -> R
     fs::rename(&part, &path).map_err(|_| "Cannot publish OpenMausBot config".to_owned())
 }
 
+/// The name of the node's MCP server among OpenMausBot's `mcpServers`.
+pub const POM_MCP_SERVER: &str = "pom";
+
+/// The node's MCP endpoint with the harness plugin's tools opened at
+/// `initialize`, from the gateway's loopback `/v1` base URL.
+pub fn pom_mcp_url(openai_base_url: &str) -> String {
+    let base = openai_base_url.trim_end_matches('/');
+    let base = base.strip_suffix("/v1").unwrap_or(base);
+    format!("{base}/mcp?plugins=harness")
+}
+
+/// Adds or refreshes `mcpServers.pom` (streamable HTTP, the node's
+/// `/mcp?plugins=harness`, `Authorization: Bearer <key>`) in
+/// `<data>/config.json`, so every bot can call the `harness.*` tools. Every
+/// other field and server is kept. OpenMausBot reads remote servers as
+/// `{type, url, headers}` (`server/mcp-registry.js`).
+pub fn register_pom_mcp(data: &Path, url: &str, api_key: &str) -> Result<(), String> {
+    if !url.starts_with("http://127.0.0.1:") && !url.starts_with("http://localhost:") {
+        return Err("POM MCP server must be loopback".into());
+    }
+    let path = data.join("config.json");
+    let mut root: Value = match fs::read_to_string(&path) {
+        Ok(text) => {
+            serde_json::from_str(&text).map_err(|_| "OpenMausBot config.json is not valid JSON")?
+        }
+        Err(_) => json!({}),
+    };
+    let object = root
+        .as_object_mut()
+        .ok_or("OpenMausBot config.json is not an object")?;
+    let servers = object.entry("mcpServers").or_insert_with(|| json!({}));
+    let servers = servers
+        .as_object_mut()
+        .ok_or("OpenMausBot mcpServers is not an object")?;
+    let wanted = json!({
+        "type": "http",
+        "url": url,
+        "headers": {"Authorization": format!("Bearer {api_key}")}
+    });
+    let mut entry = servers
+        .get(POM_MCP_SERVER)
+        .filter(|entry| entry.is_object())
+        .cloned()
+        .unwrap_or_else(|| json!({}));
+    for key in ["type", "url", "headers"] {
+        entry[key] = wanted[key].clone();
+    }
+    if servers.get(POM_MCP_SERVER) == Some(&entry) {
+        return Ok(());
+    }
+    servers.insert(POM_MCP_SERVER.into(), entry);
+    write_config(data, &path, &root)
+}
+
+fn write_config(data: &Path, path: &Path, root: &Value) -> Result<(), String> {
+    fs::create_dir_all(data).map_err(|_| "Cannot create OpenMausBot data directory")?;
+    let text =
+        serde_json::to_string_pretty(root).map_err(|_| "Cannot encode OpenMausBot config")?;
+    let part = path.with_extension("json.pom-partial");
+    fs::write(&part, text + "\n").map_err(|_| "Cannot write OpenMausBot config")?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&part, fs::Permissions::from_mode(0o600));
+    }
+    if path.exists() && cfg!(windows) {
+        fs::remove_file(path).map_err(|_| "Cannot replace OpenMausBot config")?;
+    }
+    fs::rename(&part, path).map_err(|_| "Cannot publish OpenMausBot config".to_owned())
+}
+
 /// The models the gateway lists now, in its order; `None` when it cannot be read.
 pub fn gateway_models(base_url: &str, api_key: &str) -> Option<Vec<String>> {
     let reply: Value = ureq::AgentBuilder::new()
@@ -519,6 +602,35 @@ pub fn gateway_models(base_url: &str, api_key: &str) -> Option<Vec<String>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_installer_writes_the_pom_mcp_connector() {
+        let data = temp("pom-mcp");
+        fs::write(
+            data.join("config.json"),
+            r#"{"mcpServers": {"other": {"command": "x"}}, "theme": "dark"}"#,
+        )
+        .unwrap();
+        let url = pom_mcp_url("http://127.0.0.1:8080/v1/");
+        assert_eq!(url, "http://127.0.0.1:8080/mcp?plugins=harness");
+        register_pom_mcp(&data, &url, "pom-key-1").unwrap();
+        let config: Value =
+            serde_json::from_str(&fs::read_to_string(data.join("config.json")).unwrap()).unwrap();
+        let pom = &config["mcpServers"]["pom"];
+        assert_eq!(pom["type"], "http");
+        assert_eq!(pom["url"], "http://127.0.0.1:8080/mcp?plugins=harness");
+        assert_eq!(pom["headers"]["Authorization"], "Bearer pom-key-1");
+        assert_eq!(config["mcpServers"]["other"]["command"], "x");
+        assert_eq!(config["theme"], "dark");
+        register_pom_mcp(&data, &url, "pom-key-2").unwrap();
+        let config: Value =
+            serde_json::from_str(&fs::read_to_string(data.join("config.json")).unwrap()).unwrap();
+        assert_eq!(
+            config["mcpServers"]["pom"]["headers"]["Authorization"],
+            "Bearer pom-key-2"
+        );
+        assert!(register_pom_mcp(&data, "http://10.0.0.1:8080/mcp", "k").is_err());
+    }
 
     fn temp(name: &str) -> PathBuf {
         let path = std::env::temp_dir().join(format!("omb-{name}-{}", std::process::id()));

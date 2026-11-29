@@ -6,7 +6,8 @@ use crate::{
     bridge::{self, Bridge},
     context::Context,
     installer::{self, InstallMode, Step},
-    plugin_directory,
+    plugin_directory, pom_mcp,
+    tools::Cli,
 };
 use serde_json::{json, Value};
 use std::{
@@ -15,7 +16,10 @@ use std::{
     net::{TcpListener, TcpStream},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
-    sync::{Arc, Mutex},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -101,7 +105,14 @@ pub struct Supervisor {
     context: Mutex<Context>,
     busy: Mutex<bool>,
     login: Arc<Login>,
+    /// The headless CLI against the running server, for the MCP tools.
+    cli: Mutex<Option<Cli>>,
+    /// The harness event session and the room watcher's stop flag.
+    links: Mutex<Option<(Option<pom_mcp::Session>, Arc<AtomicBool>)>>,
 }
+
+/// `<plugin dir>/pom-api-key`: the node API key the operator pasted.
+const POM_KEY_FILE: &str = "pom-api-key";
 
 impl Supervisor {
     pub fn new() -> Arc<Self> {
@@ -112,6 +123,8 @@ impl Supervisor {
             context: Mutex::new(Context::default()),
             busy: Mutex::new(false),
             login: Arc::new(Login::default()),
+            cli: Mutex::new(None),
+            links: Mutex::new(None),
         })
     }
 
@@ -215,6 +228,87 @@ impl Supervisor {
         Ok(self.login.public())
     }
 
+    pub fn cli(&self) -> Option<Cli> {
+        self.cli.lock().unwrap().clone()
+    }
+
+    /// The node API key for the `pom` MCP connector: a `pom_api_key` string
+    /// in the preferences if the node ever sends one, else the pasted file.
+    fn pom_key(&self, base: &Path) -> Option<String> {
+        let preference = self.context.lock().unwrap().preferences["pom_api_key"]
+            .as_str()
+            .map(str::to_owned);
+        preference
+            .or_else(|| fs::read_to_string(base.join(POM_KEY_FILE)).ok())
+            .map(|key| key.trim().to_owned())
+            .filter(|key| !key.is_empty())
+    }
+
+    /// Whether a key is saved; the key itself never leaves the plugin.
+    pub fn pom_key_status(&self) -> Result<Value, String> {
+        let base = plugin_directory()?;
+        Ok(json!({"saved": self.pom_key(&base).is_some()}))
+    }
+
+    /// Saves (or, empty, removes) the key and restarts the server with it.
+    pub fn set_pom_key(self: &Arc<Self>, key: &str) -> Result<Value, String> {
+        let key = key.trim();
+        if key.len() > 512 || key.chars().any(|c| c.is_control() || c.is_whitespace()) {
+            return Err("The key must be one line of printable text".into());
+        }
+        let base = plugin_directory()?;
+        fs::create_dir_all(&base).map_err(|_| "Cannot create OpenMausBot runtime directory")?;
+        let path = base.join(POM_KEY_FILE);
+        if key.is_empty() {
+            let _ = fs::remove_file(&path);
+        } else {
+            fs::write(&path, key).map_err(|_| "Cannot save the key")?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
+            }
+        }
+        if installer::install_mode(&base) == InstallMode::Installed {
+            self.restart();
+        }
+        self.pom_key_status()
+    }
+
+    /// The CLI, the harness event session and the room watcher, once the
+    /// server answers on `port`.
+    fn start_links(&self, base: &Path, home: &Path, port: u16, mcp: Option<(String, String)>) {
+        let mut env = installer::node_env_pairs(base, home);
+        env.push(("OMB_PORT".into(), port.to_string().into()));
+        let cli = Cli {
+            program: installer::node_binary(base),
+            prefix: vec![installer::omb_cli(base).into_os_string()],
+            env,
+        };
+        *self.cli.lock().unwrap() = Some(cli.clone());
+        let session = mcp.map(|(url, key)| {
+            let rooms = pom_mcp::RoomMap::new(pom_mcp::rooms_file(base));
+            let poster = cli.clone();
+            pom_mcp::Session::start(url, key, move |data| {
+                pom_mcp::relay_event(&data, &rooms, &|room, text| {
+                    pom_mcp::post_with_cli(&poster, room, text)
+                });
+            })
+        });
+        let stop = Arc::new(AtomicBool::new(false));
+        if let Some(host) = self.context.lock().unwrap().host_api.clone() {
+            pom_mcp::watch_rooms(cli, host, stop.clone());
+        }
+        *self.links.lock().unwrap() = Some((session, stop));
+    }
+
+    fn stop_links(&self) {
+        self.cli.lock().unwrap().take();
+        if let Some((_session, stop)) = self.links.lock().unwrap().take() {
+            stop.store(true, Ordering::SeqCst);
+        }
+    }
+
     /// Stops the server and starts it again once the old launch thread ended.
     pub fn restart(self: &Arc<Self>) {
         let this = Arc::clone(self);
@@ -281,6 +375,14 @@ impl Supervisor {
             let served = installer::gateway_models(&gateway.openai_base_url, &gateway.api_key);
             installer::register_pom(&data, &gateway.openai_base_url, served.as_deref())?;
         }
+        let mcp = match (&gateway, self.pom_key(&base)) {
+            (Some(gateway), Some(key)) => {
+                let url = installer::pom_mcp_url(&gateway.openai_base_url);
+                installer::register_pom_mcp(&data, &url, &key)?;
+                Some((url, key))
+            }
+            _ => None,
+        };
 
         self.set("starting", "Starting OpenMausBot");
         let access = Access::load(&base);
@@ -337,6 +439,7 @@ impl Supervisor {
             }
             thread::sleep(Duration::from_millis(500));
         }
+        self.start_links(&base, &home, port, mcp);
         let bridge = bridge::start(port).map_err(|_| "Cannot start the OpenMausBot bridge")?;
         let (bridge_port, token) = (bridge.port, bridge.token.clone());
         if let Some(running) = self.process.lock().unwrap().as_mut() {
@@ -354,6 +457,7 @@ impl Supervisor {
             }
             if self.exited() {
                 self.process.lock().unwrap().take();
+                self.stop_links();
                 self.set("error", "OpenMausBot stopped; see server.log");
                 return Ok(());
             }
@@ -410,6 +514,7 @@ impl Supervisor {
     /// Ends the install and the server with everything they started: the
     /// bots' engines, shells and browsers live in the server's process group.
     pub fn stop(&self) {
+        self.stop_links();
         if let Some(child) = self.installer.lock().unwrap().take() {
             end_group(child);
         }

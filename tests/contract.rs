@@ -244,3 +244,44 @@ fn built_bundle_exists_when_required() {
         }
     }
 }
+
+#[test]
+fn release_manifest_tools_follow_the_node_contract() {
+    let tools = &json("release/manifest.json")["tools"];
+    assert_eq!(
+        tools["summary"],
+        "Talk to a team of AI bots in OpenMausBot rooms."
+    );
+    assert!(tools["summary"].as_str().unwrap().len() <= 200);
+    let list = tools["list"].as_array().expect("tools.list");
+    assert!(!list.is_empty() && list.len() <= 16);
+    let valid = |name: &str| {
+        let mut chars = name.chars();
+        chars.next().is_some_and(|c| c.is_ascii_lowercase())
+            && chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+            && name.len() <= 48
+    };
+    let mut names = BTreeSet::new();
+    for tool in list {
+        let name = tool["name"].as_str().expect("tool name");
+        assert!(valid(name), "{name}");
+        assert!(names.insert(name), "duplicate {name}");
+        assert!(tool["description"].as_str().is_some_and(|d| !d.is_empty()));
+        assert_eq!(tool["input_schema"]["type"], "object", "{name}");
+        assert!(
+            text("src/tools.rs").contains(&format!("\"{name}\"")),
+            "{name} is not handled"
+        );
+    }
+    assert_eq!(
+        names,
+        BTreeSet::from([
+            "list_bots",
+            "list_rooms",
+            "read_room",
+            "run",
+            "send",
+            "wait_run"
+        ])
+    );
+}

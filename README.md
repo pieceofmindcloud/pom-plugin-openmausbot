@@ -15,14 +15,16 @@ guide: `docs/getting-started.md`; agent notes: `AGENTS.md`.
 | `src/lib.rs` | entry `pom_openmausbot_plugin_v1` and the operation dispatch |
 | `src/context.rs` | `host.configure`: gateway, workspace root, host API, preferences |
 | `src/installer.rs` | pinned Node.js download, `npm ci` from `runtime/`, `pom` engine in OpenMausBot's config |
-| `src/supervisor.rs` | background install, the server process group, status for the screen |
+| `src/supervisor.rs` | background install, the server process group, status for the screen, the MCP links |
+| `src/tools.rs` | `rpc.tools.call`: the MCP tools of `release/manifest.json` over OpenMausBot's headless CLI |
+| `src/pom_mcp.rs` | rmcp client session on the node's `/mcp?plugins=harness`, harness events into rooms, `room.message` to the node |
 | `src/bridge.rs` | authenticated loopback bridge that mounts the web app under the POM proxy |
 | `runtime/` | `package.json` and lockfile of the pinned `openmausbot` package |
 | `ui/manifest.json` | `pom-plugin-ui/v1`: menu, routes, screens, i18n, docs, assets |
 | `ui/src/host/` | the only code that reads `__POM_HOST__` (SDK helpers, `ready()`) |
 | `ui/src/screens/` | one export per screen named in the manifest |
 | `i18n/` | catalogs with bare keys; the build prefixes `openmausbot.` |
-| `release/manifest.json` | release contract: ABI, `feature_set`, preferences schema |
+| `release/manifest.json` | release contract: ABI, `feature_set`, sandbox, MCP `tools` |
 | `scripts/` | UI build, native build, packaging, CI plan, license server upload |
 | `tests/contract.rs` | static contract checks of both manifests |
 

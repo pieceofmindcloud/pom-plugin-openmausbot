@@ -17,6 +17,13 @@ ureq = { version = "2.12", default-features = false, features = ["tls", "json"] 
 flate2 = "1"
 tar = "0.4"
 zip = { version = "2.2", default-features = false, features = ["deflate"] }
+tokio = { version = "1", features = ["rt", "time", "sync", "macros"] }
+rmcp = { version = "3.12", default-features = false, features = ["client", "transport-streamable-http-client-reqwest", "reqwest"] }
+
+[dev-dependencies]
+rmcp = { version = "3.12", default-features = false, features = ["client", "transport-streamable-http-client-reqwest", "reqwest", "server", "transport-streamable-http-server"] }
+tokio = { version = "1", features = ["full"] }
+axum = "0.7"
 
 [[test]]
 name = "contract"

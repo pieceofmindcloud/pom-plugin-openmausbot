@@ -19,7 +19,9 @@ mod account;
 mod bridge;
 mod context;
 mod installer;
+mod pom_mcp;
 mod supervisor;
+mod tools;
 
 use context::Context;
 use serde_json::{json, Value};
@@ -98,6 +100,18 @@ impl Plugin {
             "rpc.account.login" => self
                 .supervisor
                 .login_start(request["params"]["email"].as_str().unwrap_or_default()),
+            // The MCP tools of `release/manifest.json`, called through the node.
+            "rpc.tools.call" => tools::call(
+                self.supervisor.cli().as_ref(),
+                request["params"]["name"].as_str().unwrap_or_default(),
+                &request["params"]["arguments"],
+            ),
+            // The node API key for the `pom` MCP connector, pasted by the
+            // operator: no host_api route mints one for a plugin.
+            "rpc.pom_key" => self.supervisor.pom_key_status(),
+            "rpc.pom_key.set" => self
+                .supervisor
+                .set_pom_key(request["params"]["key"].as_str().unwrap_or_default()),
             "rpc.account.code" => self
                 .supervisor
                 .login_code(request["params"]["code"].as_str().unwrap_or_default()),

@@ -1,0 +1,361 @@
+//! The MCP tools this plugin offers through the node (`release/manifest.json`,
+//! section `tools`): each one runs OpenMausBot's headless CLI against the
+//! running server and answers MCP content blocks. A call arrives as
+//! `rpc.tools.call {params: {name, arguments}, profile, caller_plugin?}`.
+//!
+//! The CLI is `node cli.js <verb> ... --json` with the same cleared
+//! environment as the server (`TMPDIR` kept) and `OMB_PORT` naming the
+//! server's loopback port; OpenMausBot trusts its owner on loopback.
+
+use serde_json::{json, Value};
+use std::ffi::OsString;
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
+use std::sync::mpsc;
+use std::time::Duration;
+
+/// The longest `wait_run` waits: the node gives a call 120 s.
+pub const MAX_WAIT_S: u64 = 110;
+const DEFAULT_WAIT_S: u64 = 100;
+/// A CLI call other than `wait` ends well inside the node's 120 s.
+const CLI_TIMEOUT: Duration = Duration::from_secs(115);
+
+/// How to run OpenMausBot's CLI.
+#[derive(Clone, Debug)]
+pub struct Cli {
+    pub program: PathBuf,
+    pub prefix: Vec<OsString>,
+    /// The whole environment of the child (it starts cleared).
+    pub env: Vec<(String, OsString)>,
+}
+
+impl Cli {
+    /// Runs one verb with `--json` and returns its JSON document and exit code.
+    pub fn run(&self, args: &[&str]) -> Result<(Value, i32), String> {
+        let mut command = Command::new(&self.program);
+        command
+            .args(&self.prefix)
+            .args(args)
+            .arg("--json")
+            .env_clear()
+            .envs(self.env.iter().map(|(key, value)| (key, value)))
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        // The sandbox points TMPDIR at the plugin's own folder: keep it.
+        if !self.env.iter().any(|(key, _)| key == "TMPDIR") {
+            if let Some(tmp) = std::env::var_os("TMPDIR") {
+                command.env("TMPDIR", tmp);
+            }
+        }
+        let child = command
+            .spawn()
+            .map_err(|error| format!("cannot run openmausbot: {error}"))?;
+        let id = child.id();
+        let (sender, receiver) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = sender.send(child.wait_with_output());
+        });
+        let output = match receiver.recv_timeout(CLI_TIMEOUT) {
+            Ok(output) => output.map_err(|error| error.to_string())?,
+            Err(_) => {
+                #[cfg(unix)]
+                unsafe {
+                    libc::kill(id as i32, libc::SIGKILL);
+                }
+                let _ = id;
+                return Err("openmausbot did not answer in time".into());
+            }
+        };
+        let code = output.status.code().unwrap_or(1);
+        let text = String::from_utf8_lossy(&output.stdout);
+        let value = serde_json::from_str(text.trim()).unwrap_or_else(|_| json!({"output": text}));
+        Ok((value, code))
+    }
+}
+
+fn text_block(value: &Value) -> Value {
+    let text = match value {
+        Value::String(text) => text.clone(),
+        other => serde_json::to_string_pretty(other).unwrap_or_default(),
+    };
+    json!({"type": "text", "text": text})
+}
+
+fn reply(value: Value, is_error: bool) -> Value {
+    json!({"content": [text_block(&value)], "is_error": is_error})
+}
+
+fn string<'a>(arguments: &'a Value, key: &str) -> Result<&'a str, String> {
+    arguments[key]
+        .as_str()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| format!("`{key}` is required"))
+}
+
+/// One CLI verb, its JSON document as the tool's answer; a failed verb (an
+/// exit code other than 0) is a tool error, with OpenMausBot's message.
+fn verb(cli: &Cli, args: &[&str]) -> Value {
+    match cli.run(args) {
+        Ok((value, 0)) => reply(value, false),
+        Ok((value, _)) => reply(value, true),
+        Err(error) => reply(json!(error), true),
+    }
+}
+
+/// `rpc.tools.call`: `{content, is_error}`; an unknown tool is an error of the call.
+pub fn call(cli: Option<&Cli>, name: &str, arguments: &Value) -> Result<Value, String> {
+    if !matches!(
+        name,
+        "list_bots" | "list_rooms" | "send" | "run" | "read_room" | "wait_run"
+    ) {
+        return Err(format!("unknown tool: {name}"));
+    }
+    let Some(cli) = cli else {
+        return Ok(reply(
+            json!("OpenMausBot is not running yet: open it in POM first"),
+            true,
+        ));
+    };
+    match tool(cli, name, arguments) {
+        Ok(value) => Ok(value),
+        Err(error) => Ok(reply(json!(error), true)),
+    }
+}
+
+fn tool(cli: &Cli, name: &str, arguments: &Value) -> Result<Value, String> {
+    Ok(match name {
+        "list_bots" => verb(cli, &["bots", "list"]),
+        "list_rooms" => verb(cli, &["channels"]),
+        "send" => {
+            let bot = string(arguments, "bot")?;
+            let text = string(arguments, "text")?;
+            match arguments["room"]
+                .as_str()
+                .map(str::trim)
+                .filter(|r| !r.is_empty())
+            {
+                // In a room the message names the bot, as a person would.
+                Some(room) => {
+                    let addressed = format!("@{bot} {text}");
+                    verb(cli, &["send", room, "--text", &addressed])
+                }
+                None => verb(cli, &["send", bot, "--text", text]),
+            }
+        }
+        "run" => {
+            let bot = string(arguments, "bot")?;
+            let task = string(arguments, "task")?;
+            let (value, code) = cli.run(&["run", bot, "--text", task, "--wait", "none"])?;
+            let thread = value["threadId"].as_str();
+            match (code, thread) {
+                (0, Some(thread)) => {
+                    let since = value["since"].as_i64().unwrap_or(0);
+                    reply(json!({"run_id": format!("{thread}:{since}")}), false)
+                }
+                _ => reply(value, true),
+            }
+        }
+        "wait_run" => {
+            let run_id = string(arguments, "run_id")?;
+            let (thread, since) = run_id
+                .rsplit_once(':')
+                .filter(|(thread, since)| !thread.is_empty() && since.parse::<i64>().is_ok())
+                .ok_or("`run_id` is not one `run` returned")?;
+            let seconds = arguments["timeout_s"]
+                .as_u64()
+                .unwrap_or(DEFAULT_WAIT_S)
+                .clamp(1, MAX_WAIT_S);
+            let timeout = format!("{seconds}s");
+            let (value, code) = cli.run(&[
+                "wait",
+                "--thread",
+                thread,
+                "--since",
+                since,
+                "--timeout",
+                &timeout,
+                "--on-input",
+                "exit",
+            ])?;
+            // 0 done, 3 needs an answer, 4 still running: answers, not failures.
+            let state = match code {
+                0 => "done",
+                3 => "needs_input",
+                4 => "running",
+                _ => "failed",
+            };
+            let mut value = if value.is_object() {
+                value
+            } else {
+                json!({"output": value})
+            };
+            value["state"] = json!(state);
+            reply(value, state == "failed")
+        }
+        "read_room" => {
+            let room = string(arguments, "room")?;
+            let (value, code) = cli.run(&["messages", room, "--limit", "200"])?;
+            if code != 0 {
+                return Ok(reply(value, true));
+            }
+            let since = arguments["since"]
+                .as_str()
+                .filter(|since| !since.is_empty());
+            reply(read_since(&value, since), false)
+        }
+        _ => unreachable!(),
+    })
+}
+
+fn message_id(message: &Value) -> Option<String> {
+    match &message["id"] {
+        Value::String(id) => Some(id.clone()),
+        Value::Number(id) => Some(id.to_string()),
+        _ => None,
+    }
+}
+
+/// The messages after `since` (a message id a previous call returned as its
+/// `cursor`) and the new cursor, the id of the last message.
+pub fn read_since(result: &Value, since: Option<&str>) -> Value {
+    let all = result["messages"].as_array().cloned().unwrap_or_default();
+    let start = since
+        .and_then(|since| {
+            all.iter()
+                .position(|message| message_id(message).as_deref() == Some(since))
+        })
+        .map_or(0, |index| index + 1);
+    let messages: Vec<Value> = all[start..].to_vec();
+    let cursor = all
+        .last()
+        .and_then(message_id)
+        .or_else(|| since.map(str::to_owned));
+    json!({"messages": messages, "cursor": cursor})
+}
+
+#[cfg(test)]
+pub mod tests {
+    use super::*;
+    use std::fs;
+    use std::path::Path;
+
+    /// A fake `openmausbot` on a PATH of its own: it records its arguments
+    /// and environment and prints `reply`.
+    pub fn fake_cli(directory: &Path, reply: &str) -> Cli {
+        fs::create_dir_all(directory).unwrap();
+        let script = directory.join("openmausbot");
+        fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"{dir}/args\"\nenv > \"{dir}/env\"\ncat <<'EOF'\n{reply}\nEOF\n",
+                dir = directory.display()
+            ),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        Cli {
+            program: "openmausbot".into(),
+            prefix: Vec::new(),
+            env: vec![
+                (
+                    "PATH".into(),
+                    format!("{}:/usr/bin:/bin", directory.display()).into(),
+                ),
+                ("TMPDIR".into(), directory.join("tmp").into()),
+            ],
+        }
+    }
+
+    fn temp(name: &str) -> PathBuf {
+        let path = std::env::temp_dir().join(format!("omb-tools-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&path);
+        path
+    }
+
+    #[test]
+    fn tools_call_send_runs_the_cli_with_bot_and_text() {
+        let directory = temp("send");
+        let cli = fake_cli(&directory, r#"{"ok": true, "threadId": "t1"}"#);
+        let answer = call(
+            Some(&cli),
+            "send",
+            &json!({"bot": "Ada", "text": "hello there"}),
+        )
+        .unwrap();
+        assert_eq!(answer["is_error"], false);
+        let args = fs::read_to_string(directory.join("args")).unwrap();
+        assert_eq!(args, "send\nAda\n--text\nhello there\n--json\n");
+        let env = fs::read_to_string(directory.join("env")).unwrap();
+        assert!(env.contains("TMPDIR="), "{env}");
+
+        call(
+            Some(&cli),
+            "send",
+            &json!({"bot": "Ada", "text": "hi", "room": "Launch"}),
+        )
+        .unwrap();
+        let args = fs::read_to_string(directory.join("args")).unwrap();
+        assert_eq!(args, "send\nLaunch\n--text\n@Ada hi\n--json\n");
+    }
+
+    #[test]
+    fn run_returns_a_run_id_that_wait_run_reads() {
+        let directory = temp("run");
+        let cli = fake_cli(
+            &directory,
+            r#"{"ok": true, "threadId": "th-9", "since": 1234}"#,
+        );
+        let answer = call(
+            Some(&cli),
+            "run",
+            &json!({"bot": "Ada", "task": "build it"}),
+        )
+        .unwrap();
+        let text = answer["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains("th-9:1234"), "{text}");
+        let args = fs::read_to_string(directory.join("args")).unwrap();
+        assert_eq!(args, "run\nAda\n--text\nbuild it\n--wait\nnone\n--json\n");
+
+        call(
+            Some(&cli),
+            "wait_run",
+            &json!({"run_id": "th-9:1234", "timeout_s": 500}),
+        )
+        .unwrap();
+        let args = fs::read_to_string(directory.join("args")).unwrap();
+        assert_eq!(
+            args,
+            "wait\n--thread\nth-9\n--since\n1234\n--timeout\n110s\n--on-input\nexit\n--json\n"
+        );
+    }
+
+    #[test]
+    fn unknown_tools_fail_and_missing_arguments_are_tool_errors() {
+        assert!(call(None, "nope", &json!({})).is_err());
+        let not_running = call(None, "list_bots", &json!({})).unwrap();
+        assert_eq!(not_running["is_error"], true);
+        let directory = temp("missing");
+        let cli = fake_cli(&directory, "{}");
+        let missing = call(Some(&cli), "send", &json!({"bot": "Ada"})).unwrap();
+        assert_eq!(missing["is_error"], true);
+    }
+
+    #[test]
+    fn read_room_returns_messages_after_the_cursor() {
+        let result = json!({"messages": [{"id": "a"}, {"id": "b"}, {"id": "c"}]});
+        let all = read_since(&result, None);
+        assert_eq!(all["messages"].as_array().unwrap().len(), 3);
+        assert_eq!(all["cursor"], "c");
+        let newer = read_since(&result, Some("b"));
+        assert_eq!(newer["messages"], json!([{"id": "c"}]));
+        let none = read_since(&result, Some("c"));
+        assert_eq!(none["messages"], json!([]));
+        assert_eq!(none["cursor"], "c");
+    }
+}

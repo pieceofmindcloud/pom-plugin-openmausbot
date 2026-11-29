@@ -9,5 +9,120 @@
     "network": "internet",
     "listen": "loopback",
     "gpu": false
+  },
+  "tools": {
+    "summary": "Talk to a team of AI bots in OpenMausBot rooms.",
+    "list": [
+      {
+        "name": "list_bots",
+        "description": "List the OpenMausBot bots, with team, state and id.",
+        "input_schema": {
+          "type": "object",
+          "properties": {},
+          "required": [],
+          "additionalProperties": false
+        }
+      },
+      {
+        "name": "list_rooms",
+        "description": "List the OpenMausBot rooms (group chats) and who is in them.",
+        "input_schema": {
+          "type": "object",
+          "properties": {},
+          "required": [],
+          "additionalProperties": false
+        }
+      },
+      {
+        "name": "send",
+        "description": "Send one message to a bot and return at once. With room, the message goes to that room addressed to the bot.",
+        "input_schema": {
+          "type": "object",
+          "properties": {
+            "bot": {
+              "type": "string",
+              "description": "Bot name or id"
+            },
+            "text": {
+              "type": "string",
+              "description": "The message"
+            },
+            "room": {
+              "type": "string",
+              "description": "Room name or id (optional)"
+            }
+          },
+          "required": [
+            "bot",
+            "text"
+          ],
+          "additionalProperties": false
+        }
+      },
+      {
+        "name": "run",
+        "description": "Give a bot one job in a new conversation without waiting; returns run_id for wait_run.",
+        "input_schema": {
+          "type": "object",
+          "properties": {
+            "bot": {
+              "type": "string",
+              "description": "Bot name or id"
+            },
+            "task": {
+              "type": "string",
+              "description": "What to do"
+            }
+          },
+          "required": [
+            "bot",
+            "task"
+          ],
+          "additionalProperties": false
+        }
+      },
+      {
+        "name": "read_room",
+        "description": "Read the latest messages of a room; pass the returned cursor as since to read only newer ones.",
+        "input_schema": {
+          "type": "object",
+          "properties": {
+            "room": {
+              "type": "string",
+              "description": "Room name or id"
+            },
+            "since": {
+              "type": "string",
+              "description": "Cursor from a previous read_room"
+            }
+          },
+          "required": [
+            "room"
+          ],
+          "additionalProperties": false
+        }
+      },
+      {
+        "name": "wait_run",
+        "description": "Wait for a job started by run, at most 110 s. state is done, needs_input, running (call again) or failed.",
+        "input_schema": {
+          "type": "object",
+          "properties": {
+            "run_id": {
+              "type": "string"
+            },
+            "timeout_s": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 110
+            }
+          },
+          "required": [
+            "run_id"
+          ],
+          "additionalProperties": false
+        }
+      }
+    ]
   }
 }
