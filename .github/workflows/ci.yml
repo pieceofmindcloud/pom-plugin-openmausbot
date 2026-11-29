@@ -30,3 +30,25 @@ jobs:
           POM_UI_REQUIRE_DIST: '1'
       - name: Release plan
         run: tests/test_ci_plan.sh
+
+  windows:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: ui/package-lock.json
+      - name: Build UI assets
+        shell: bash
+        run: scripts/build-ui.sh
+      - name: Rust tests
+        shell: bash
+        run: cargo test --locked
+        env:
+          POM_UI_REQUIRE_DIST: '1'
