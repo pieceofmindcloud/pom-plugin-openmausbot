@@ -14,11 +14,12 @@ use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::time::Duration;
 
-/// The longest `wait_run` waits: the node gives a call 120 s.
-pub const MAX_WAIT_S: u64 = 110;
-const DEFAULT_WAIT_S: u64 = 100;
-/// A CLI call other than `wait` ends well inside the node's 120 s.
-const CLI_TIMEOUT: Duration = Duration::from_secs(115);
+/// The longest `wait_run` waits: the node gives a tool call 10 s and the
+/// plugin host serves one request at a time.
+pub const MAX_WAIT_S: u64 = 8;
+const DEFAULT_WAIT_S: u64 = 8;
+/// Every CLI child is killed after this, inside the node's 10 s.
+const CLI_TIMEOUT: Duration = Duration::from_secs(8);
 
 /// How to run OpenMausBot's CLI.
 #[derive(Clone, Debug)]
@@ -64,7 +65,10 @@ impl Cli {
                     libc::kill(id as i32, libc::SIGKILL);
                 }
                 let _ = id;
-                return Err("openmausbot did not answer in time".into());
+                return Err(format!(
+                    "openmausbot did not answer within {} s; try again",
+                    CLI_TIMEOUT.as_secs()
+                ));
             }
         };
         let code = output.status.code().unwrap_or(1);
@@ -186,12 +190,15 @@ fn tool(cli: &Cli, name: &str, arguments: &Value) -> Result<Value, String> {
                 4 => "running",
                 _ => "failed",
             };
+            if state == "running" {
+                return Ok(reply(json!({"status": "running", "run_id": run_id}), false));
+            }
             let mut value = if value.is_object() {
                 value
             } else {
                 json!({"output": value})
             };
-            value["state"] = json!(state);
+            value["status"] = json!(state);
             reply(value, state == "failed")
         }
         "read_room" => {
@@ -331,8 +338,40 @@ pub mod tests {
         let args = fs::read_to_string(directory.join("args")).unwrap();
         assert_eq!(
             args,
-            "wait\n--thread\nth-9\n--since\n1234\n--timeout\n110s\n--on-input\nexit\n--json\n"
+            "wait\n--thread\nth-9\n--since\n1234\n--timeout\n8s\n--on-input\nexit\n--json\n"
         );
+    }
+
+    #[test]
+    fn wait_run_answers_running_with_the_run_id_when_not_done() {
+        let directory = temp("running");
+        let cli = fake_cli(&directory, r#"{"ok": false, "exitCode": 4}"#);
+        let script = directory.join("openmausbot");
+        let body = fs::read_to_string(&script)
+            .unwrap()
+            .replace("\nEOF\n", "\nEOF\nexit 4\n");
+        fs::write(&script, body).unwrap();
+        let answer = call(Some(&cli), "wait_run", &json!({"run_id": "th-1:5"})).unwrap();
+        assert_eq!(answer["is_error"], false);
+        let text: Value =
+            serde_json::from_str(answer["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(text, json!({"status": "running", "run_id": "th-1:5"}));
+    }
+
+    #[test]
+    fn a_slow_cli_is_killed_with_a_clear_error() {
+        let directory = temp("slow");
+        let cli = fake_cli(&directory, "{}");
+        let script = directory.join("openmausbot");
+        fs::write(&script, "#!/bin/sh\nexec sleep 30\n").unwrap();
+        let started = std::time::Instant::now();
+        let answer = call(Some(&cli), "list_bots", &json!({})).unwrap();
+        assert!(started.elapsed() < Duration::from_secs(10));
+        assert_eq!(answer["is_error"], true);
+        assert!(answer["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("within 8 s"));
     }
 
     #[test]
