@@ -402,14 +402,16 @@ mod tests {
         let directory = temp("relay");
         let rooms = Arc::new(RoomMap::new(rooms_file(&directory)));
         rooms.remember("ag-1", "launch-room").unwrap();
-        let cli = crate::tools::tests::fake_cli(&directory.join("cli"), r#"{"ok": true}"#);
+        let (sent, texts) = mpsc::channel::<(String, String)>();
+        let sent = Mutex::new(sent);
         let (posted, received) = mpsc::channel::<String>();
         let posted = Mutex::new(posted);
         let url = serve_fake_node();
         let relay_rooms = rooms.clone();
         let _session = Session::start(url, "key".into(), move |data| {
             if let Some(room) = relay_event(&data, &relay_rooms, &|room, text| {
-                post_with_cli(&cli, room, text)
+                let _ = sent.lock().unwrap().send((room.into(), text.into()));
+                Ok(())
             }) {
                 let _ = posted.lock().unwrap().send(room);
             }
@@ -418,10 +420,12 @@ mod tests {
             .recv_timeout(Duration::from_secs(20))
             .expect("the event reached the room");
         assert_eq!(room, "launch-room");
-        let args = fs::read_to_string(directory.join("cli/args")).unwrap();
         assert_eq!(
-            args,
-            "send\nlaunch-room\n--text\n[harness] fixer finished: tests pass\n--json\n"
+            texts.recv().unwrap(),
+            (
+                "launch-room".to_owned(),
+                "[harness] fixer finished: tests pass".to_owned()
+            )
         );
     }
 

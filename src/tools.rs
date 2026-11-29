@@ -71,8 +71,13 @@ impl Cli {
                 unsafe {
                     libc::kill(-(id as i32), libc::SIGKILL);
                 }
-                #[cfg(not(unix))]
-                let _ = id;
+                // No process groups on Windows: end the child's tree.
+                #[cfg(windows)]
+                let _ = Command::new("taskkill")
+                    .args(["/T", "/F", "/PID", &id.to_string()])
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status();
                 return Err(format!(
                     "{TIMED_OUT} {} s; try again",
                     CLI_TIMEOUT.as_secs()
@@ -125,8 +130,8 @@ fn checked_name<'a>(arguments: &'a Value, key: &str) -> Result<&'a str, String> 
 
 /// One CLI verb, its JSON document as the tool's answer; a failed verb (an
 /// exit code other than 0) is a tool error, with OpenMausBot's message.
-fn verb(cli: &Cli, args: &[&str]) -> Value {
-    match cli.run(args) {
+fn verb(run: Runner, args: &[&str]) -> Value {
+    match run(args) {
         Ok((value, 0)) => reply(value, false),
         Ok((value, _)) => reply(value, true),
         Err(error) => reply(json!(error), true),
@@ -147,13 +152,21 @@ pub fn call(cli: Option<&Cli>, name: &str, arguments: &Value) -> Result<Value, S
             true,
         ));
     };
-    match tool(cli, name, arguments) {
+    call_with(&|args: &[&str]| cli.run(args), name, arguments)
+}
+
+/// What runs one CLI verb: `Cli::run` in production, a stand-in in tests.
+pub type Runner<'a> = &'a dyn Fn(&[&str]) -> Result<(Value, i32), String>;
+
+/// `call` with the CLI behind `run`.
+pub fn call_with(run: Runner, name: &str, arguments: &Value) -> Result<Value, String> {
+    match tool(run, name, arguments) {
         Ok(value) => Ok(value),
         Err(error) => Ok(reply(json!(error), true)),
     }
 }
 
-fn tool(cli: &Cli, name: &str, arguments: &Value) -> Result<Value, String> {
+fn tool(cli: Runner, name: &str, arguments: &Value) -> Result<Value, String> {
     Ok(match name {
         "list_bots" => verb(cli, &["bots", "list"]),
         "list_rooms" => verb(cli, &["channels"]),
@@ -176,7 +189,7 @@ fn tool(cli: &Cli, name: &str, arguments: &Value) -> Result<Value, String> {
         "run" => {
             let bot = checked_name(arguments, "bot")?;
             let task = string(arguments, "task")?;
-            let (value, code) = cli.run(&["run", bot, "--text", task, "--wait", "none"])?;
+            let (value, code) = cli(&["run", bot, "--text", task, "--wait", "none"])?;
             let thread = value["threadId"].as_str();
             match (code, thread) {
                 (0, Some(thread)) => {
@@ -198,7 +211,7 @@ fn tool(cli: &Cli, name: &str, arguments: &Value) -> Result<Value, String> {
                 .clamp(1, MAX_CLI_WAIT_S);
             let timeout = format!("{seconds}s");
             let running = || reply(json!({"status": "running", "run_id": run_id}), false);
-            let outcome = cli.run(&[
+            let outcome = cli(&[
                 "wait",
                 "--thread",
                 thread,
@@ -233,7 +246,7 @@ fn tool(cli: &Cli, name: &str, arguments: &Value) -> Result<Value, String> {
         }
         "read_room" => {
             let room = checked_name(arguments, "room")?;
-            let (value, code) = cli.run(&["messages", room, "--limit", "200"])?;
+            let (value, code) = cli(&["messages", room, "--limit", "200"])?;
             if code != 0 {
                 return Ok(reply(value, true));
             }
@@ -275,11 +288,14 @@ pub fn read_since(result: &Value, since: Option<&str>) -> Value {
 #[cfg(test)]
 pub mod tests {
     use super::*;
+    #[cfg(unix)]
     use std::fs;
+    #[cfg(unix)]
     use std::path::Path;
 
-    /// A fake `openmausbot` on a PATH of its own: it records its arguments
+    /// A fake `openmausbot` (POSIX shell) on a PATH of its own: it records its arguments
     /// and environment and prints `reply`.
+    #[cfg(unix)]
     pub fn fake_cli(directory: &Path, reply: &str) -> Cli {
         fs::create_dir_all(directory).unwrap();
         let script = directory.join("openmausbot");
@@ -309,12 +325,14 @@ pub mod tests {
         }
     }
 
+    #[cfg(unix)]
     fn temp(name: &str) -> PathBuf {
         let path = std::env::temp_dir().join(format!("omb-tools-{name}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&path);
         path
     }
 
+    #[cfg(unix)]
     #[test]
     fn tools_call_send_runs_the_cli_with_bot_and_text() {
         let directory = temp("send");
@@ -341,6 +359,7 @@ pub mod tests {
         assert_eq!(args, "send\nLaunch\n--text\n@Ada hi\n--json\n");
     }
 
+    #[cfg(unix)]
     #[test]
     fn run_returns_a_run_id_that_wait_run_reads() {
         let directory = temp("run");
@@ -372,6 +391,7 @@ pub mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn wait_run_answers_running_with_the_run_id_when_not_done() {
         let directory = temp("running");
@@ -388,6 +408,7 @@ pub mod tests {
         assert_eq!(text, json!({"status": "running", "run_id": "th-1:5"}));
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_slow_cli_is_killed_with_a_clear_error() {
         let directory = temp("slow");
@@ -404,6 +425,7 @@ pub mod tests {
             .contains("within 8 s"));
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_wait_run_that_outlasts_the_kill_answers_running() {
         let directory = temp("slow-wait");
@@ -418,8 +440,11 @@ pub mod tests {
 
     #[test]
     fn names_that_read_as_options_are_refused() {
-        let directory = temp("inject");
-        let cli = fake_cli(&directory, "{}");
+        let ran = std::cell::Cell::new(false);
+        let run = |_: &[&str]| {
+            ran.set(true);
+            Ok((json!({}), 0))
+        };
         for arguments in [
             json!({"bot": "--url=http://evil", "text": "x"}),
             json!({"bot": "Ada", "text": "x", "room": "-r"}),
@@ -431,12 +456,12 @@ pub mod tests {
             } else {
                 "read_room"
             };
-            let answer = call(Some(&cli), tool, &arguments).unwrap();
+            let answer = call_with(&run, tool, &arguments).unwrap();
             assert_eq!(answer["is_error"], true, "{arguments}");
         }
-        let bad_run = call(Some(&cli), "wait_run", &json!({"run_id": "--x:5"})).unwrap();
+        let bad_run = call_with(&run, "wait_run", &json!({"run_id": "--x:5"})).unwrap();
         assert_eq!(bad_run["is_error"], true);
-        assert!(!directory.join("args").exists());
+        assert!(!ran.get());
     }
 
     #[test]
@@ -444,10 +469,123 @@ pub mod tests {
         assert!(call(None, "nope", &json!({})).is_err());
         let not_running = call(None, "list_bots", &json!({})).unwrap();
         assert_eq!(not_running["is_error"], true);
-        let directory = temp("missing");
-        let cli = fake_cli(&directory, "{}");
-        let missing = call(Some(&cli), "send", &json!({"bot": "Ada"})).unwrap();
+        let run = |_: &[&str]| Ok((json!({}), 0));
+        let missing = call_with(&run, "send", &json!({"bot": "Ada"})).unwrap();
         assert_eq!(missing["is_error"], true);
+    }
+
+    /// Runs `call_with` against a stand-in CLI that records the verb and
+    /// answers `outcome`; portable, no process.
+    fn with_stand_in(
+        name: &str,
+        arguments: Value,
+        outcome: Result<(Value, i32), String>,
+    ) -> (Value, Vec<String>) {
+        let seen = std::cell::RefCell::new(Vec::new());
+        let run = |args: &[&str]| {
+            *seen.borrow_mut() = args.iter().map(|arg| arg.to_string()).collect();
+            outcome.clone()
+        };
+        let answer = call_with(&run, name, &arguments).unwrap();
+        let args = seen.borrow().clone();
+        (answer, args)
+    }
+
+    fn answer_json(answer: &Value) -> Value {
+        serde_json::from_str(answer["content"][0]["text"].as_str().unwrap()).unwrap()
+    }
+
+    #[test]
+    fn each_tool_builds_its_cli_verb() {
+        let ok = || Ok((json!({"ok": true}), 0));
+        let (_, args) = with_stand_in("list_bots", json!({}), ok());
+        assert_eq!(args, ["bots", "list"]);
+        let (_, args) = with_stand_in("list_rooms", json!({}), ok());
+        assert_eq!(args, ["channels"]);
+        let (answer, args) = with_stand_in("send", json!({"bot": "Ada", "text": "hi"}), ok());
+        assert_eq!(answer["is_error"], false);
+        assert_eq!(args, ["send", "Ada", "--text", "hi"]);
+        let (_, args) = with_stand_in(
+            "send",
+            json!({"bot": "Ada", "text": "hi", "room": "Launch"}),
+            ok(),
+        );
+        assert_eq!(args, ["send", "Launch", "--text", "@Ada hi"]);
+        let (answer, args) = with_stand_in(
+            "run",
+            json!({"bot": "Ada", "task": "build"}),
+            Ok((json!({"threadId": "th-9", "since": 1234}), 0)),
+        );
+        assert_eq!(args, ["run", "Ada", "--text", "build", "--wait", "none"]);
+        assert_eq!(answer_json(&answer), json!({"run_id": "th-9:1234"}));
+        let (answer, args) = with_stand_in(
+            "read_room",
+            json!({"room": "Launch", "since": "a"}),
+            Ok((json!({"messages": [{"id": "a"}, {"id": "b"}]}), 0)),
+        );
+        assert_eq!(args, ["messages", "Launch", "--limit", "200"]);
+        assert_eq!(answer_json(&answer)["cursor"], "b");
+    }
+
+    #[test]
+    fn wait_run_stays_under_the_kill_and_answers_running() {
+        let (answer, args) = with_stand_in(
+            "wait_run",
+            json!({"run_id": "th-1:5", "timeout_s": 500}),
+            Ok((json!({"ok": true, "reply": "done"}), 0)),
+        );
+        assert_eq!(
+            args,
+            [
+                "wait",
+                "--thread",
+                "th-1",
+                "--since",
+                "5",
+                "--timeout",
+                "6s",
+                "--on-input",
+                "exit"
+            ]
+        );
+        assert_eq!(answer_json(&answer)["status"], "done");
+        let running = json!({"status": "running", "run_id": "th-1:5"});
+        let (answer, _) =
+            with_stand_in("wait_run", json!({"run_id": "th-1:5"}), Ok((json!({}), 4)));
+        assert_eq!(answer_json(&answer), running);
+        let killed = Err(format!("{TIMED_OUT} 8 s; try again"));
+        let (answer, _) = with_stand_in("wait_run", json!({"run_id": "th-1:5"}), killed);
+        assert_eq!(answer["is_error"], false);
+        assert_eq!(answer_json(&answer), running);
+        let (answer, _) =
+            with_stand_in("wait_run", json!({"run_id": "th-1:5"}), Ok((json!({}), 3)));
+        assert_eq!(answer_json(&answer)["status"], "needs_input");
+    }
+
+    /// A real child that outlives the kill, on every platform.
+    #[test]
+    fn a_child_that_outlives_the_kill_is_ended_with_a_clear_error() {
+        let cli = if cfg!(windows) {
+            Cli {
+                program: "powershell".into(),
+                prefix: ["-NoProfile", "-Command", "Start-Sleep 30 #"]
+                    .map(OsString::from)
+                    .to_vec(),
+                env: std::env::vars_os()
+                    .filter_map(|(key, value)| Some((key.into_string().ok()?, value)))
+                    .collect(),
+            }
+        } else {
+            Cli {
+                program: "sh".into(),
+                prefix: ["-c", "exec sleep 30", "sh"].map(OsString::from).to_vec(),
+                env: vec![("PATH".into(), "/usr/bin:/bin".into())],
+            }
+        };
+        let started = std::time::Instant::now();
+        let error = cli.run(&["bots", "list"]).unwrap_err();
+        assert!(started.elapsed() < Duration::from_secs(10));
+        assert!(error.contains("within 8 s"), "{error}");
     }
 
     #[test]
