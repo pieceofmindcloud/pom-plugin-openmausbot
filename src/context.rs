@@ -109,10 +109,12 @@ mod tests {
 
     #[test]
     fn reads_every_part_of_host_configure() {
+        // An absolute path on the platform running the test.
+        let workspace = if cfg!(windows) { r"C:\data\workspace" } else { "/data/workspace" };
         let context = Context::from_configure(&json!({
             "operation": "host.configure",
             "gateway": {"openai_base_url": "http://127.0.0.1:8080/v1/", "api_key": "sk-x"},
-            "workspace_root": "/data/workspace",
+            "workspace_root": workspace,
             "host_api": {"base_url": "http://127.0.0.1:8080/api/plugin-host", "token": "t"},
             "preferences": {"features": {"example_feature_enabled": true}, "storage_directory": null}
         }))
@@ -123,7 +125,7 @@ mod tests {
         );
         assert_eq!(
             context.workspace_root,
-            Some(PathBuf::from("/data/workspace"))
+            Some(PathBuf::from(workspace))
         );
         assert!(context.host_api.is_some());
         assert!(context.preferences["features"]["example_feature_enabled"] == true);
