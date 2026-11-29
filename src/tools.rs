@@ -14,12 +14,14 @@ use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::time::Duration;
 
-/// The longest `wait_run` waits: the node gives a tool call 10 s and the
-/// plugin host serves one request at a time.
-pub const MAX_WAIT_S: u64 = 8;
-const DEFAULT_WAIT_S: u64 = 8;
-/// Every CLI child is killed after this, inside the node's 10 s.
+/// The node gives a tool call 10 s and the plugin host serves one request
+/// at a time, so `wait_run` waits at most `MAX_CLI_WAIT_S` (its default).
+/// Every CLI child (its whole process group) is killed after this, inside
+/// the node's 10 s.
 const CLI_TIMEOUT: Duration = Duration::from_secs(8);
+/// `wait --timeout` stays under the kill, so the CLI can answer "running".
+const MAX_CLI_WAIT_S: u64 = 6;
+const TIMED_OUT: &str = "openmausbot did not answer within";
 
 /// How to run OpenMausBot's CLI.
 #[derive(Clone, Debug)]
@@ -43,6 +45,11 @@ impl Cli {
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            command.process_group(0);
+        }
         // The sandbox points TMPDIR at the plugin's own folder: keep it.
         if !self.env.iter().any(|(key, _)| key == "TMPDIR") {
             if let Some(tmp) = std::env::var_os("TMPDIR") {
@@ -62,11 +69,12 @@ impl Cli {
             Err(_) => {
                 #[cfg(unix)]
                 unsafe {
-                    libc::kill(id as i32, libc::SIGKILL);
+                    libc::kill(-(id as i32), libc::SIGKILL);
                 }
+                #[cfg(not(unix))]
                 let _ = id;
                 return Err(format!(
-                    "openmausbot did not answer within {} s; try again",
+                    "{TIMED_OUT} {} s; try again",
                     CLI_TIMEOUT.as_secs()
                 ));
             }
@@ -96,6 +104,23 @@ fn string<'a>(arguments: &'a Value, key: &str) -> Result<&'a str, String> {
         .map(str::trim)
         .filter(|value| !value.is_empty())
         .ok_or_else(|| format!("`{key}` is required"))
+}
+
+/// A bot, room or thread name passed to the CLI as a positional or a flag
+/// value: never one that reads as an option or breaks a line.
+pub fn safe_name(value: &str) -> bool {
+    !value.is_empty() && !value.starts_with('-') && !value.chars().any(char::is_control)
+}
+
+fn checked_name<'a>(arguments: &'a Value, key: &str) -> Result<&'a str, String> {
+    let value = string(arguments, key)?;
+    if safe_name(value) {
+        Ok(value)
+    } else {
+        Err(format!(
+            "`{key}` must not start with '-' or contain control characters"
+        ))
+    }
 }
 
 /// One CLI verb, its JSON document as the tool's answer; a failed verb (an
@@ -133,13 +158,13 @@ fn tool(cli: &Cli, name: &str, arguments: &Value) -> Result<Value, String> {
         "list_bots" => verb(cli, &["bots", "list"]),
         "list_rooms" => verb(cli, &["channels"]),
         "send" => {
-            let bot = string(arguments, "bot")?;
+            let bot = checked_name(arguments, "bot")?;
             let text = string(arguments, "text")?;
-            match arguments["room"]
-                .as_str()
-                .map(str::trim)
-                .filter(|r| !r.is_empty())
-            {
+            let room = match arguments["room"].as_str().map(str::trim) {
+                Some(room) if !room.is_empty() => Some(checked_name(arguments, "room")?),
+                _ => None,
+            };
+            match room {
                 // In a room the message names the bot, as a person would.
                 Some(room) => {
                     let addressed = format!("@{bot} {text}");
@@ -149,7 +174,7 @@ fn tool(cli: &Cli, name: &str, arguments: &Value) -> Result<Value, String> {
             }
         }
         "run" => {
-            let bot = string(arguments, "bot")?;
+            let bot = checked_name(arguments, "bot")?;
             let task = string(arguments, "task")?;
             let (value, code) = cli.run(&["run", bot, "--text", task, "--wait", "none"])?;
             let thread = value["threadId"].as_str();
@@ -165,14 +190,15 @@ fn tool(cli: &Cli, name: &str, arguments: &Value) -> Result<Value, String> {
             let run_id = string(arguments, "run_id")?;
             let (thread, since) = run_id
                 .rsplit_once(':')
-                .filter(|(thread, since)| !thread.is_empty() && since.parse::<i64>().is_ok())
+                .filter(|(thread, since)| safe_name(thread) && since.parse::<i64>().is_ok())
                 .ok_or("`run_id` is not one `run` returned")?;
             let seconds = arguments["timeout_s"]
                 .as_u64()
-                .unwrap_or(DEFAULT_WAIT_S)
-                .clamp(1, MAX_WAIT_S);
+                .unwrap_or(MAX_CLI_WAIT_S)
+                .clamp(1, MAX_CLI_WAIT_S);
             let timeout = format!("{seconds}s");
-            let (value, code) = cli.run(&[
+            let running = || reply(json!({"status": "running", "run_id": run_id}), false);
+            let outcome = cli.run(&[
                 "wait",
                 "--thread",
                 thread,
@@ -182,7 +208,11 @@ fn tool(cli: &Cli, name: &str, arguments: &Value) -> Result<Value, String> {
                 &timeout,
                 "--on-input",
                 "exit",
-            ])?;
+            ]);
+            let (value, code) = match outcome {
+                Err(error) if error.starts_with(TIMED_OUT) => return Ok(running()),
+                other => other?,
+            };
             // 0 done, 3 needs an answer, 4 still running: answers, not failures.
             let state = match code {
                 0 => "done",
@@ -191,7 +221,7 @@ fn tool(cli: &Cli, name: &str, arguments: &Value) -> Result<Value, String> {
                 _ => "failed",
             };
             if state == "running" {
-                return Ok(reply(json!({"status": "running", "run_id": run_id}), false));
+                return Ok(running());
             }
             let mut value = if value.is_object() {
                 value
@@ -202,7 +232,7 @@ fn tool(cli: &Cli, name: &str, arguments: &Value) -> Result<Value, String> {
             reply(value, state == "failed")
         }
         "read_room" => {
-            let room = string(arguments, "room")?;
+            let room = checked_name(arguments, "room")?;
             let (value, code) = cli.run(&["messages", room, "--limit", "200"])?;
             if code != 0 {
                 return Ok(reply(value, true));
@@ -338,7 +368,7 @@ pub mod tests {
         let args = fs::read_to_string(directory.join("args")).unwrap();
         assert_eq!(
             args,
-            "wait\n--thread\nth-9\n--since\n1234\n--timeout\n8s\n--on-input\nexit\n--json\n"
+            "wait\n--thread\nth-9\n--since\n1234\n--timeout\n6s\n--on-input\nexit\n--json\n"
         );
     }
 
@@ -372,6 +402,41 @@ pub mod tests {
             .as_str()
             .unwrap()
             .contains("within 8 s"));
+    }
+
+    #[test]
+    fn a_wait_run_that_outlasts_the_kill_answers_running() {
+        let directory = temp("slow-wait");
+        let cli = fake_cli(&directory, "{}");
+        fs::write(directory.join("openmausbot"), "#!/bin/sh\nexec sleep 30\n").unwrap();
+        let answer = call(Some(&cli), "wait_run", &json!({"run_id": "th-1:5"})).unwrap();
+        assert_eq!(answer["is_error"], false);
+        let text: Value =
+            serde_json::from_str(answer["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(text, json!({"status": "running", "run_id": "th-1:5"}));
+    }
+
+    #[test]
+    fn names_that_read_as_options_are_refused() {
+        let directory = temp("inject");
+        let cli = fake_cli(&directory, "{}");
+        for arguments in [
+            json!({"bot": "--url=http://evil", "text": "x"}),
+            json!({"bot": "Ada", "text": "x", "room": "-r"}),
+            json!({"bot": "Ada\nB", "text": "x"}),
+            json!({"room": "--port"}),
+        ] {
+            let tool = if arguments.get("text").is_some() {
+                "send"
+            } else {
+                "read_room"
+            };
+            let answer = call(Some(&cli), tool, &arguments).unwrap();
+            assert_eq!(answer["is_error"], true, "{arguments}");
+        }
+        let bad_run = call(Some(&cli), "wait_run", &json!({"run_id": "--x:5"})).unwrap();
+        assert_eq!(bad_run["is_error"], true);
+        assert!(!directory.join("args").exists());
     }
 
     #[test]

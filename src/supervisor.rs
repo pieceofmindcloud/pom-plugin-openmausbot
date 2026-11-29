@@ -232,14 +232,11 @@ impl Supervisor {
         self.cli.lock().unwrap().clone()
     }
 
-    /// The node API key for the `pom` MCP connector: a `pom_api_key` string
-    /// in the preferences if the node ever sends one, else the pasted file.
+    /// The node API key for the `pom` MCP connector, the file the operator
+    /// saved with `rpc.pom_key.set`.
     fn pom_key(&self, base: &Path) -> Option<String> {
-        let preference = self.context.lock().unwrap().preferences["pom_api_key"]
-            .as_str()
-            .map(str::to_owned);
-        preference
-            .or_else(|| fs::read_to_string(base.join(POM_KEY_FILE)).ok())
+        fs::read_to_string(base.join(POM_KEY_FILE))
+            .ok()
             .map(|key| key.trim().to_owned())
             .filter(|key| !key.is_empty())
     }

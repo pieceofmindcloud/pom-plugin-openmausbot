@@ -92,7 +92,7 @@ impl RoomMap {
 fn room_in_name(name: &str) -> Option<&str> {
     let rest = name.trim().strip_prefix('#')?;
     let room = rest.split_whitespace().next()?;
-    (!room.is_empty()).then_some(room)
+    crate::tools::safe_name(room).then_some(room)
 }
 
 /// The room an event's agent belongs to, recording one learned from its name.
@@ -292,7 +292,8 @@ pub fn watch_rooms(cli: Cli, host: HostApi, stop: Arc<AtomicBool>) {
                 .stdout(Stdio::piped())
                 .stderr(Stdio::null());
             let Ok(mut child) = command.spawn() else {
-                return;
+                std::thread::sleep(RETRY);
+                continue;
             };
             if let Some(stdout) = child.stdout.take() {
                 for line in BufReader::new(stdout).lines() {

@@ -108,6 +108,10 @@ impl Plugin {
             ),
             // The node API key for the `pom` MCP connector, pasted by the
             // operator: no host_api route mints one for a plugin.
+            // Only this node's admin operator, never another plugin.
+            "rpc.pom_key" | "rpc.pom_key.set" if !operator(request) => {
+                Err("only the admin operator manages the POM API key".into())
+            }
             "rpc.pom_key" => self.supervisor.pom_key_status(),
             "rpc.pom_key.set" => self
                 .supervisor
@@ -118,6 +122,11 @@ impl Plugin {
             _ => Err("unknown operation".into()),
         }
     }
+}
+
+/// The admin profile asking from a screen, not another plugin.
+fn operator(request: &Value) -> bool {
+    request["profile"] == "admin" && request.get("caller_plugin").is_none()
 }
 
 /// `<directory of POM_PLUGIN_DB>/<plugin_code>`: fixed files of this plugin
@@ -210,6 +219,20 @@ mod tests {
             .query(&json!({"operation": "host.services"}))
             .unwrap();
         assert_eq!(services["services"][0]["kind"], "agent");
+    }
+
+    #[test]
+    fn only_the_admin_operator_manages_the_pom_key() {
+        let plugin = Plugin::new(&Value::Null).unwrap();
+        for request in [
+            json!({"operation": "rpc.pom_key", "profile": "worker"}),
+            json!({"operation": "rpc.pom_key"}),
+            json!({"operation": "rpc.pom_key", "profile": "admin", "caller_plugin": "harness"}),
+            json!({"operation": "rpc.pom_key.set", "profile": "visitor", "params": {"key": "k"}}),
+        ] {
+            let error = plugin.query(&request).unwrap_err();
+            assert!(error.contains("admin operator"), "{request}: {error}");
+        }
     }
 
     #[test]
