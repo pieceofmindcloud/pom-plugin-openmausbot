@@ -779,7 +779,7 @@ mod tests {
             pom_harness_mcp_url(url),
             "http://127.0.0.1:8080/mcp?plugins=harness"
         );
-        register_pom_mcp(&data, &url, "pom-key-1").unwrap();
+        register_pom_mcp(&data, url, "pom-key-1").unwrap();
         let config: Value =
             serde_json::from_str(&fs::read_to_string(data.join("config.json")).unwrap()).unwrap();
         let pom = &config["mcpServers"]["pom"];
@@ -788,7 +788,7 @@ mod tests {
         assert_eq!(pom["headers"]["Authorization"], "Bearer pom-key-1");
         assert_eq!(config["mcpServers"]["other"]["command"], "x");
         assert_eq!(config["theme"], "dark");
-        register_pom_mcp(&data, &url, "pom-key-2").unwrap();
+        register_pom_mcp(&data, url, "pom-key-2").unwrap();
         let config: Value =
             serde_json::from_str(&fs::read_to_string(data.join("config.json")).unwrap()).unwrap();
         assert_eq!(
