@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
 import { PhoneAccess } from "./PhoneAccess";
 import { hostVersion, loader, onLoaderRetry, rpc, ui, usePluginI18n } from "../host/runtime";
 
@@ -10,6 +10,7 @@ type Status = {
   progress?: number;
   mode?: "install" | "update";
 };
+type McpServer = { name: string; url: string; token_configured: boolean };
 const URL = "/api/ui/plugins/openmausbot/proxy/";
 
 /**
@@ -24,6 +25,13 @@ export function Main() {
   t.current = translate;
   const [status, setStatus] = useState<Status | null>(null);
   const [phoneOpen, setPhoneOpen] = useState(false);
+  const [mcpOpen, setMcpOpen] = useState(false);
+  const [mcpServers, setMcpServers] = useState<McpServer[]>([]);
+  const [mcpName, setMcpName] = useState("");
+  const [mcpUrl, setMcpUrl] = useState("");
+  const [mcpToken, setMcpToken] = useState("");
+  const [mcpBusy, setMcpBusy] = useState(false);
+  const [mcpError, setMcpError] = useState<string | null>(null);
   // An install ran in this mount: the end is a success, not a plain opening.
   const installed = useRef(false);
   // `install` or `update`: `starting` carries no mode, and the bar keeps its title.
@@ -45,6 +53,43 @@ export function Main() {
       (reason: unknown) => setStatus({ status: "error", detail: reason instanceof Error ? reason.message : String(reason) }),
     );
   }, [load]);
+  const loadMcpServers = useCallback(async () => {
+    setMcpError(null);
+    try {
+      setMcpServers(await rpc<McpServer[]>("mcp_servers"));
+    } catch (reason) {
+      setMcpError(reason instanceof Error ? reason.message : String(reason));
+    }
+  }, []);
+  const addMcpServer = async (event: FormEvent) => {
+    event.preventDefault();
+    setMcpBusy(true);
+    setMcpError(null);
+    try {
+      const servers = await rpc<McpServer[]>("mcp_server.add", { name: mcpName, url: mcpUrl, token: mcpToken });
+      setMcpServers(servers);
+      setMcpName("");
+      setMcpUrl("");
+      setMcpToken("");
+      load();
+    } catch (reason) {
+      setMcpError(reason instanceof Error ? reason.message : String(reason));
+    } finally {
+      setMcpBusy(false);
+    }
+  };
+  const removeMcpServer = async (name: string) => {
+    setMcpBusy(true);
+    setMcpError(null);
+    try {
+      setMcpServers(await rpc<McpServer[]>("mcp_server.remove", { name }));
+      load();
+    } catch (reason) {
+      setMcpError(reason instanceof Error ? reason.message : String(reason));
+    } finally {
+      setMcpBusy(false);
+    }
+  };
 
   // Covered from the first render, before the first status answers.
   useEffect(() => void loader.show(), []);
@@ -98,9 +143,35 @@ export function Main() {
   return (
     <div className="pb-page pb-stack">
       {status?.status === "ready" ? (
-        <button type="button" className="pb-phone" onClick={() => setPhoneOpen(true)}>{translate("access.open")}</button>
+        <>
+          <button type="button" className="pb-mcp-open" onClick={() => { setMcpOpen(true); void loadMcpServers(); }}>{translate("mcp.open")}</button>
+          <button type="button" className="pb-phone" onClick={() => setPhoneOpen(true)}>{translate("access.open")}</button>
+        </>
       ) : null}
       {phoneOpen ? <PhoneAccess onClose={() => setPhoneOpen(false)} /> : null}
+      {mcpOpen ? (
+        <section className="pb-mcp-sheet" role="dialog" aria-modal="false" aria-labelledby="pb-mcp-title">
+          <div className="pb-mcp-head">
+            <h2 id="pb-mcp-title">{translate("mcp.title")}</h2>
+            <button type="button" className="pb-close" onClick={() => setMcpOpen(false)} aria-label={translate("mcp.close")}>×</button>
+          </div>
+          <p className="pb-muted">{translate("mcp.description")}</p>
+          {mcpServers.map((server) => (
+            <div className="pb-mcp-server" key={server.name}>
+              <div><strong>{server.name}</strong><code>{server.url}</code></div>
+              <span>{server.token_configured ? translate("mcp.tokenSaved") : translate("mcp.noToken")}</span>
+              <button type="button" className="pb-mcp-remove" disabled={mcpBusy} onClick={() => void removeMcpServer(server.name)}>{translate("mcp.remove")}</button>
+            </div>
+          ))}
+          <form className="pb-mcp-form" onSubmit={addMcpServer}>
+            <label>{translate("mcp.name")}<input required maxLength={48} pattern="[a-z][a-z0-9_-]*[a-z0-9]|[a-z]" value={mcpName} onChange={(event) => setMcpName(event.target.value)} /></label>
+            <label>{translate("mcp.url")}<input required type="url" placeholder="https://example.com/mcp" value={mcpUrl} onChange={(event) => setMcpUrl(event.target.value)} /></label>
+            <label>{translate("mcp.token")}<input type="password" autoComplete="new-password" value={mcpToken} onChange={(event) => setMcpToken(event.target.value)} /></label>
+            <div className="pb-actions"><button type="submit" disabled={mcpBusy}>{translate("mcp.add")}</button></div>
+          </form>
+          {mcpError && <p className="pb-error" role="alert">{mcpError}</p>}
+        </section>
+      ) : null}
       {status?.status === "ready" ? (
         <iframe className="pb-app" src={URL} title="OpenMausBot" allow="clipboard-read; clipboard-write; microphone; camera; fullscreen"
           onLoad={frameLoaded} onError={frameLoaded} />

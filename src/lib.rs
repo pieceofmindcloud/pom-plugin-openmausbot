@@ -106,16 +106,22 @@ impl Plugin {
                 request["params"]["name"].as_str().unwrap_or_default(),
                 &request["params"]["arguments"],
             ),
-            // The node API key for the `pom` MCP connector, pasted by the
-            // operator: no host_api route mints one for a plugin.
-            // Only this node's admin operator, never another plugin.
-            "rpc.pom_key" | "rpc.pom_key.set" if !operator(request) => {
-                Err("only the admin operator manages the POM API key".into())
+            // MCP server configuration may contain remote credentials. Only
+            // this node's admin operator can read metadata or change it.
+            "rpc.mcp_servers" | "rpc.mcp_server.add" | "rpc.mcp_server.remove"
+                if !operator(request) =>
+            {
+                Err("only the admin operator manages MCP servers".into())
             }
-            "rpc.pom_key" => self.supervisor.pom_key_status(),
-            "rpc.pom_key.set" => self
+            "rpc.mcp_servers" => self.supervisor.mcp_servers(),
+            "rpc.mcp_server.add" => self.supervisor.add_mcp_server(
+                request["params"]["name"].as_str().unwrap_or_default(),
+                request["params"]["url"].as_str().unwrap_or_default(),
+                request["params"]["token"].as_str().unwrap_or_default(),
+            ),
+            "rpc.mcp_server.remove" => self
                 .supervisor
-                .set_pom_key(request["params"]["key"].as_str().unwrap_or_default()),
+                .remove_mcp_server(request["params"]["name"].as_str().unwrap_or_default()),
             "rpc.account.code" => self
                 .supervisor
                 .login_code(request["params"]["code"].as_str().unwrap_or_default()),
@@ -222,13 +228,13 @@ mod tests {
     }
 
     #[test]
-    fn only_the_admin_operator_manages_the_pom_key() {
+    fn only_the_admin_operator_manages_custom_mcp_servers() {
         let plugin = Plugin::new(&Value::Null).unwrap();
         for request in [
-            json!({"operation": "rpc.pom_key", "profile": "worker"}),
-            json!({"operation": "rpc.pom_key"}),
-            json!({"operation": "rpc.pom_key", "profile": "admin", "caller_plugin": "harness"}),
-            json!({"operation": "rpc.pom_key.set", "profile": "visitor", "params": {"key": "k"}}),
+            json!({"operation": "rpc.mcp_servers", "profile": "worker"}),
+            json!({"operation": "rpc.mcp_servers"}),
+            json!({"operation": "rpc.mcp_server.add", "profile": "admin", "caller_plugin": "harness", "params": {"name": "x", "url": "https://example.com"}}),
+            json!({"operation": "rpc.mcp_server.remove", "profile": "visitor", "params": {"name": "x"}}),
         ] {
             let error = plugin.query(&request).unwrap_err();
             assert!(error.contains("admin operator"), "{request}: {error}");

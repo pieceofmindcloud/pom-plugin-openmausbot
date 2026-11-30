@@ -13,11 +13,11 @@ guide: `docs/getting-started.md`; agent notes: `AGENTS.md`.
 |---|---|
 | `src/abi.rs` | C ABI v1 boundary (`create`, `ingest`, `query`, `free_buffer`, `shutdown`) |
 | `src/lib.rs` | entry `pom_openmausbot_plugin_v1` and the operation dispatch |
-| `src/context.rs` | `host.configure`: gateway, workspace root, host API, preferences |
-| `src/installer.rs` | pinned Node.js download, `npm ci` from `runtime/`, `pom` engine in OpenMausBot's config |
-| `src/supervisor.rs` | background install, the server process group, status for the screen, the MCP links |
+| `src/context.rs` | `host.configure`: gateway, dedicated MCP credential, workspace root, host API, preferences |
+| `src/installer.rs` | pinned Node.js download, `npm ci` from `runtime/`, POM engine and MCP servers in OpenMausBot's config |
+| `src/supervisor.rs` | background install, the server process group, status for the screen, admin MCP server settings and the POM MCP links |
 | `src/tools.rs` | `rpc.tools.call`: the MCP tools of `release/manifest.json` over OpenMausBot's headless CLI |
-| `src/pom_mcp.rs` | rmcp client session on the node's `/mcp?plugins=harness`, harness events into rooms, `room.message` to the node |
+| `src/pom_mcp.rs` | rmcp client session on the node's `/mcp?plugins=harness` (event relay only; the bots' connector is the plain `/mcp`), harness events into rooms, `room.message` to the node |
 | `src/bridge.rs` | authenticated loopback bridge that mounts the web app under the POM proxy |
 | `runtime/` | `package.json` and lockfile of the pinned `openmausbot` package |
 | `ui/manifest.json` | `pom-plugin-ui/v1`: menu, routes, screens, i18n, docs, assets |
@@ -27,6 +27,16 @@ guide: `docs/getting-started.md`; agent notes: `AGENTS.md`.
 | `release/manifest.json` | release contract: ABI, `feature_set`, sandbox, MCP `tools` |
 | `scripts/` | UI build, native build, packaging, CI plan, license server upload |
 | `tests/contract.rs` | static contract checks of both manifests |
+
+## MCP servers
+
+POM supplies OpenMausBot with a dedicated node-local `/mcp` key through
+`host.configure`; it is distinct from the inference key and is never entered
+or returned by the plugin UI. OpenMausBot registers the POM server automatically.
+The **MCP servers** button in the plugin screen lets the node's admin add or
+remove additional streamable-HTTP MCP endpoints, with an optional Bearer token.
+Other OpenMausBot settings and MCP entries are preserved; credentials are
+redacted from the management RPC and stored in the private config file.
 
 ## Build and verify
 

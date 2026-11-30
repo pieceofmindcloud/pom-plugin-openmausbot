@@ -25,6 +25,7 @@ use std::{
 };
 
 const START_TIMEOUT: Duration = Duration::from_secs(120);
+const LEGACY_POM_MCP_KEY_FILE: &str = "pom-api-key";
 
 #[derive(Clone)]
 pub struct Status {
@@ -111,9 +112,6 @@ pub struct Supervisor {
     links: Mutex<Option<(Option<pom_mcp::Session>, Arc<AtomicBool>)>>,
 }
 
-/// `<plugin dir>/pom-api-key`: the node API key the operator pasted.
-const POM_KEY_FILE: &str = "pom-api-key";
-
 impl Supervisor {
     pub fn new() -> Arc<Self> {
         Arc::new(Self {
@@ -140,9 +138,18 @@ impl Supervisor {
     /// plugin is on demand: the host only runs while the screen is open). A
     /// first install waits for the screen, which is the opt-in.
     pub fn configure(self: &Arc<Self>, context: Context) {
-        *self.context.lock().unwrap() = context;
+        let changed = {
+            let mut current = self.context.lock().unwrap();
+            let changed = *current != context;
+            *current = context;
+            changed
+        };
         if plugin_directory().is_ok_and(|base| base.join(".installed").exists()) {
-            self.launch();
+            if changed && self.status().phase == "ready" {
+                self.restart();
+            } else {
+                self.launch();
+            }
         }
     }
 
@@ -232,44 +239,38 @@ impl Supervisor {
         self.cli.lock().unwrap().clone()
     }
 
-    /// The node API key for the `pom` MCP connector, the file the operator
-    /// saved with `rpc.pom_key.set`.
-    fn pom_key(&self, base: &Path) -> Option<String> {
-        fs::read_to_string(base.join(POM_KEY_FILE))
-            .ok()
-            .map(|key| key.trim().to_owned())
-            .filter(|key| !key.is_empty())
-    }
-
-    /// Whether a key is saved; the key itself never leaves the plugin.
-    pub fn pom_key_status(&self) -> Result<Value, String> {
+    /// The MCP servers managed by the operator. Secret headers are redacted.
+    pub fn mcp_servers(&self) -> Result<Value, String> {
         let base = plugin_directory()?;
-        Ok(json!({"saved": self.pom_key(&base).is_some()}))
+        let data = self.data_directory(&base);
+        installer::custom_mcp_servers(&data)
     }
 
-    /// Saves (or, empty, removes) the key and restarts the server with it.
-    pub fn set_pom_key(self: &Arc<Self>, key: &str) -> Result<Value, String> {
-        let key = key.trim();
-        if key.len() > 512 || key.chars().any(|c| c.is_control() || c.is_whitespace()) {
-            return Err("The key must be one line of printable text".into());
+    pub fn add_mcp_server(
+        self: &Arc<Self>,
+        name: &str,
+        url: &str,
+        token: &str,
+    ) -> Result<Value, String> {
+        let base = plugin_directory()?;
+        let data = self.data_directory(&base);
+        installer::add_custom_mcp_server(&data, name, url, token)?;
+        if installer::install_mode(&base) == InstallMode::Installed {
+            self.restart();
         }
+        self.mcp_servers()
+    }
+
+    pub fn remove_mcp_server(self: &Arc<Self>, name: &str) -> Result<Value, String> {
         let base = plugin_directory()?;
-        fs::create_dir_all(&base).map_err(|_| "Cannot create OpenMausBot runtime directory")?;
-        let path = base.join(POM_KEY_FILE);
-        if key.is_empty() {
-            let _ = fs::remove_file(&path);
-        } else {
-            fs::write(&path, key).map_err(|_| "Cannot save the key")?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
-            }
+        let data = self.data_directory(&base);
+        if !installer::remove_custom_mcp_server(&data, name)? {
+            return Err("No custom MCP server with this name exists".into());
         }
         if installer::install_mode(&base) == InstallMode::Installed {
             self.restart();
         }
-        self.pom_key_status()
+        self.mcp_servers()
     }
 
     /// The CLI, the harness event session and the room watcher, once the
@@ -335,6 +336,7 @@ impl Supervisor {
         let base = plugin_directory()?;
         fs::create_dir_all(&base).map_err(|_| "Cannot create OpenMausBot runtime directory")?;
         private_directory(&base)?;
+        let _ = fs::remove_file(base.join(LEGACY_POM_MCP_KEY_FILE));
         self.stop();
         let data = self.data_directory(&base);
         let home = data.join("home");
@@ -372,13 +374,17 @@ impl Supervisor {
             let served = installer::gateway_models(&gateway.openai_base_url, &gateway.api_key);
             installer::register_pom(&data, &gateway.openai_base_url, served.as_deref())?;
         }
-        let mcp = match (&gateway, self.pom_key(&base)) {
-            (Some(gateway), Some(key)) => {
-                let url = installer::pom_mcp_url(&gateway.openai_base_url);
-                installer::register_pom_mcp(&data, &url, &key)?;
-                Some((url, key))
+        let node_mcp = self.context.lock().unwrap().mcp.clone();
+        let mcp = match (&gateway, node_mcp) {
+            (Some(_), Some(mcp)) => {
+                installer::register_pom_mcp(&data, &mcp.url, &mcp.api_key)?;
+                // The event session opens `harness` explicitly.
+                Some((installer::pom_harness_mcp_url(&mcp.url), mcp.api_key))
             }
-            _ => None,
+            _ => {
+                installer::remove_pom_mcp(&data)?;
+                None
+            }
         };
 
         self.set("starting", "Starting OpenMausBot");

@@ -22,9 +22,18 @@ pub struct HostApi {
     pub token: String,
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct Mcp {
+    /// This node's local streamable-HTTP `/mcp` endpoint.
+    pub url: String,
+    /// A dedicated key with the `plugin_tools` permission, not the model key.
+    pub api_key: String,
+}
+
+#[derive(Clone, Default, PartialEq)]
 pub struct Context {
     pub gateway: Option<Gateway>,
+    pub mcp: Option<Mcp>,
     pub workspace_root: Option<PathBuf>,
     pub host_api: Option<HostApi>,
     /// `{"features": {<key>: bool}, "storage_directory": <abs path>|null}`.
@@ -41,6 +50,7 @@ impl std::fmt::Debug for Context {
             )
             .field("workspace_root", &self.workspace_root)
             .field("host_api", &self.host_api.as_ref().map(|h| &h.base_url))
+            .field("mcp", &self.mcp.as_ref().map(|mcp| &mcp.url))
             .field("preferences", &self.preferences)
             .finish()
     }
@@ -64,6 +74,18 @@ impl Context {
             }),
             _ => None,
         };
+        let mcp = request["mcp"]["url"]
+            .as_str()
+            .filter(|url| is_loopback(url))
+            .zip(
+                request["mcp"]["api_key"]
+                    .as_str()
+                    .filter(|key| !key.trim().is_empty()),
+            )
+            .map(|(url, api_key)| Mcp {
+                url: url.trim_end_matches('/').to_owned(),
+                api_key: api_key.to_owned(),
+            });
         let workspace_root = match request.get("workspace_root") {
             None | Some(Value::Null) => None,
             Some(Value::String(root)) if root.trim().is_empty() => None,
@@ -89,6 +111,7 @@ impl Context {
             .unwrap_or_else(|| json!({"features": {}, "storage_directory": null}));
         Ok(Self {
             gateway,
+            mcp,
             workspace_root,
             host_api,
             preferences,
@@ -118,6 +141,7 @@ mod tests {
         let context = Context::from_configure(&json!({
             "operation": "host.configure",
             "gateway": {"openai_base_url": "http://127.0.0.1:8080/v1/", "api_key": "sk-x"},
+            "mcp": {"url": "http://127.0.0.1:8080/mcp", "api_key": "mcp-secret"},
             "workspace_root": workspace,
             "host_api": {"base_url": "http://127.0.0.1:8080/api/plugin-host", "token": "t"},
             "preferences": {"features": {"example_feature_enabled": true}, "storage_directory": null}
@@ -129,6 +153,11 @@ mod tests {
         );
         assert_eq!(context.workspace_root, Some(PathBuf::from(workspace)));
         assert!(context.host_api.is_some());
+        assert_eq!(
+            context.mcp.as_ref().unwrap().url,
+            "http://127.0.0.1:8080/mcp"
+        );
+        assert_eq!(context.mcp.as_ref().unwrap().api_key, "mcp-secret");
         assert!(context.preferences["features"]["example_feature_enabled"] == true);
     }
 
@@ -147,10 +176,15 @@ mod tests {
     fn debug_hides_the_secrets() {
         let context = Context::from_configure(&json!({
             "gateway": {"openai_base_url": "http://127.0.0.1:8080/v1", "api_key": "sk-secret"},
+            "mcp": {"url": "http://127.0.0.1:8080/mcp", "api_key": "mcp-secret"},
             "host_api": {"base_url": "http://127.0.0.1:8080/api/plugin-host", "token": "tok-secret"}
         }))
         .unwrap();
         let text = format!("{context:?}");
-        assert!(!text.contains("sk-secret") && !text.contains("tok-secret"));
+        assert!(
+            !text.contains("sk-secret")
+                && !text.contains("tok-secret")
+                && !text.contains("mcp-secret")
+        );
     }
 }

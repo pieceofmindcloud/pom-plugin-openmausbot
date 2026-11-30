@@ -510,17 +510,15 @@ pub fn register_pom(data: &Path, base_url: &str, served: Option<&[String]>) -> R
 /// The name of the node's MCP server among OpenMausBot's `mcpServers`.
 pub const POM_MCP_SERVER: &str = "pom";
 
-/// The node's MCP endpoint with the harness plugin's tools opened at
-/// `initialize`, from the gateway's loopback `/v1` base URL.
-pub fn pom_mcp_url(openai_base_url: &str) -> String {
-    let base = openai_base_url.trim_end_matches('/');
-    let base = base.strip_suffix("/v1").unwrap_or(base);
-    format!("{base}/mcp?plugins=harness")
+/// The node's MCP endpoint with the harness plugin opened at `initialize`,
+/// for the event relay session only (it needs the harness events).
+pub fn pom_harness_mcp_url(mcp_url: &str) -> String {
+    format!("{}?plugins=harness", mcp_url.trim_end_matches('/'))
 }
 
 /// Adds or refreshes `mcpServers.pom` (streamable HTTP, the node's
-/// `/mcp?plugins=harness`, `Authorization: Bearer <key>`) in
-/// `<data>/config.json`, so every bot can call the `harness.*` tools. Every
+/// plain `/mcp`, `Authorization: Bearer <key>`) in
+/// `<data>/config.json`, so every bot sees the node's built-in tools and opens any plugin on demand. Every
 /// other field and server is kept. OpenMausBot reads remote servers as
 /// `{type, url, headers}` (`server/mcp-registry.js`).
 pub fn register_pom_mcp(data: &Path, url: &str, api_key: &str) -> Result<(), String> {
@@ -559,6 +557,171 @@ pub fn register_pom_mcp(data: &Path, url: &str, api_key: &str) -> Result<(), Str
     }
     servers.insert(POM_MCP_SERVER.into(), entry);
     write_config(data, &path, &root)
+}
+
+const CUSTOM_MCP_PREFIX: &str = "pom-custom-";
+
+/// A redacted view of MCP servers managed through this plugin's settings.
+pub fn custom_mcp_servers(data: &Path) -> Result<Value, String> {
+    let path = data.join("config.json");
+    let root: Value = match fs::read_to_string(&path) {
+        Ok(text) => {
+            serde_json::from_str(&text).map_err(|_| "OpenMausBot config.json is not valid JSON")?
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(json!([])),
+        Err(_) => return Err("Cannot read OpenMausBot config.json".into()),
+    };
+    let Some(servers) = root.get("mcpServers").and_then(Value::as_object) else {
+        return Ok(json!([]));
+    };
+    let listed = servers
+        .iter()
+        .filter_map(|(key, server)| {
+            let name = key.strip_prefix(CUSTOM_MCP_PREFIX)?;
+            Some(json!({
+                "name": name,
+                "url": server.get("url").and_then(Value::as_str).unwrap_or_default(),
+                "token_configured": server.get("headers")
+                    .and_then(|headers| headers.get("Authorization"))
+                    .and_then(Value::as_str)
+                    .is_some_and(|header| !header.is_empty()),
+            }))
+        })
+        .collect::<Vec<_>>();
+    Ok(json!(listed))
+}
+
+/// Adds a remote streamable-HTTP server without replacing any existing
+/// OpenMausBot settings. Names are plugin-owned, and the reserved `pom` entry
+/// remains managed by POM. Tokens are saved only in the private config file.
+pub fn add_custom_mcp_server(
+    data: &Path,
+    name: &str,
+    url: &str,
+    bearer_token: &str,
+) -> Result<(), String> {
+    let name = validate_custom_mcp_name(name)?;
+    let url = validate_custom_mcp_url(url)?;
+    let bearer_token = bearer_token.trim();
+    if bearer_token.len() > 4096
+        || bearer_token
+            .chars()
+            .any(|character| character.is_control() || character.is_whitespace())
+    {
+        return Err("The MCP token must be one line of printable text".into());
+    }
+
+    let path = data.join("config.json");
+    let mut root: Value = match fs::read_to_string(&path) {
+        Ok(text) => {
+            serde_json::from_str(&text).map_err(|_| "OpenMausBot config.json is not valid JSON")?
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => json!({}),
+        Err(_) => return Err("Cannot read OpenMausBot config.json".into()),
+    };
+    let object = root
+        .as_object_mut()
+        .ok_or("OpenMausBot config.json is not an object")?;
+    let servers = object.entry("mcpServers").or_insert_with(|| json!({}));
+    let servers = servers
+        .as_object_mut()
+        .ok_or("OpenMausBot mcpServers is not an object")?;
+    let key = format!("{CUSTOM_MCP_PREFIX}{name}");
+    if servers.contains_key(&key) {
+        return Err("An MCP server with this name already exists".into());
+    }
+    let mut server = json!({"type": "http", "url": url});
+    if !bearer_token.is_empty() {
+        server["headers"] = json!({"Authorization": format!("Bearer {bearer_token}")});
+    }
+    servers.insert(key, server);
+    write_config(data, &path, &root)
+}
+
+/// Removes only a server created through this plugin's MCP settings.
+pub fn remove_custom_mcp_server(data: &Path, name: &str) -> Result<bool, String> {
+    let name = validate_custom_mcp_name(name)?;
+    let path = data.join("config.json");
+    let mut root: Value = match fs::read_to_string(&path) {
+        Ok(text) => {
+            serde_json::from_str(&text).map_err(|_| "OpenMausBot config.json is not valid JSON")?
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(_) => return Err("Cannot read OpenMausBot config.json".into()),
+    };
+    let Some(servers) = root.get_mut("mcpServers").and_then(Value::as_object_mut) else {
+        return Ok(false);
+    };
+    let removed = servers
+        .remove(&format!("{CUSTOM_MCP_PREFIX}{name}"))
+        .is_some();
+    if removed {
+        write_config(data, &path, &root)?;
+    }
+    Ok(removed)
+}
+
+fn validate_custom_mcp_name(name: &str) -> Result<String, String> {
+    let name = name.trim();
+    let bytes = name.as_bytes();
+    if bytes.is_empty()
+        || bytes.len() > 48
+        || !bytes[0].is_ascii_lowercase()
+        || !bytes[bytes.len() - 1].is_ascii_lowercase() && !bytes[bytes.len() - 1].is_ascii_digit()
+        || !bytes.iter().all(|byte| {
+            byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'-' | b'_')
+        })
+        || name.eq_ignore_ascii_case("pom")
+    {
+        return Err("Name must be a short lowercase id; 'pom' is reserved".into());
+    }
+    Ok(name.to_owned())
+}
+
+fn validate_custom_mcp_url(url: &str) -> Result<String, String> {
+    let url = url.trim();
+    let parsed = url::Url::parse(url).map_err(|_| "Enter a valid HTTP or HTTPS MCP URL")?;
+    if !matches!(parsed.scheme(), "http" | "https")
+        || parsed.host_str().is_none()
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+    {
+        return Err(
+            "MCP server URL must use HTTP(S), have a host and contain no credentials".into(),
+        );
+    }
+    Ok(url.to_owned())
+}
+
+/// Removes the POM MCP entry when POM revokes this plugin's dedicated key.
+/// A non-POM server named `pom` is left alone unless it has our loopback shape.
+pub fn remove_pom_mcp(data: &Path) -> Result<bool, String> {
+    let path = data.join("config.json");
+    let mut root: Value = match fs::read_to_string(&path) {
+        Ok(text) => {
+            serde_json::from_str(&text).map_err(|_| "OpenMausBot config.json is not valid JSON")?
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(_) => return Err("Cannot read OpenMausBot config.json".into()),
+    };
+    let Some(servers) = root.get_mut("mcpServers").and_then(Value::as_object_mut) else {
+        return Ok(false);
+    };
+    let is_managed = servers.get(POM_MCP_SERVER).is_some_and(|server| {
+        server["type"] == "http"
+            && server["url"].as_str().is_some_and(|url| {
+                url.starts_with("http://127.0.0.1:") || url.starts_with("http://localhost:")
+            })
+            && server["headers"]["Authorization"]
+                .as_str()
+                .is_some_and(|header| header.starts_with("Bearer "))
+    });
+    if !is_managed {
+        return Ok(false);
+    }
+    servers.remove(POM_MCP_SERVER);
+    write_config(data, &path, &root)?;
+    Ok(true)
 }
 
 fn write_config(data: &Path, path: &Path, root: &Value) -> Result<(), String> {
@@ -611,14 +774,17 @@ mod tests {
             r#"{"mcpServers": {"other": {"command": "x"}}, "theme": "dark"}"#,
         )
         .unwrap();
-        let url = pom_mcp_url("http://127.0.0.1:8080/v1/");
-        assert_eq!(url, "http://127.0.0.1:8080/mcp?plugins=harness");
+        let url = "http://127.0.0.1:8080/mcp";
+        assert_eq!(
+            pom_harness_mcp_url(url),
+            "http://127.0.0.1:8080/mcp?plugins=harness"
+        );
         register_pom_mcp(&data, &url, "pom-key-1").unwrap();
         let config: Value =
             serde_json::from_str(&fs::read_to_string(data.join("config.json")).unwrap()).unwrap();
         let pom = &config["mcpServers"]["pom"];
         assert_eq!(pom["type"], "http");
-        assert_eq!(pom["url"], "http://127.0.0.1:8080/mcp?plugins=harness");
+        assert_eq!(pom["url"], "http://127.0.0.1:8080/mcp");
         assert_eq!(pom["headers"]["Authorization"], "Bearer pom-key-1");
         assert_eq!(config["mcpServers"]["other"]["command"], "x");
         assert_eq!(config["theme"], "dark");
@@ -630,6 +796,88 @@ mod tests {
             "Bearer pom-key-2"
         );
         assert!(register_pom_mcp(&data, "http://10.0.0.1:8080/mcp", "k").is_err());
+    }
+
+    #[test]
+    fn custom_mcp_servers_are_added_redacted_and_removable() {
+        let data = temp("custom-mcp");
+        fs::write(
+            data.join("config.json"),
+            r#"{"mcpServers":{"pom":{"type":"http","url":"http://127.0.0.1:8080/mcp"},"keep":{"type":"http","url":"https://keep.example/mcp"}},"theme":"dark"}"#,
+        )
+        .unwrap();
+
+        add_custom_mcp_server(
+            &data,
+            "research",
+            "https://mcp.example.com/mcp",
+            "secret-token",
+        )
+        .unwrap();
+        let listed = custom_mcp_servers(&data).unwrap();
+        assert_eq!(listed[0]["name"], "research");
+        assert_eq!(listed[0]["url"], "https://mcp.example.com/mcp");
+        assert_eq!(listed[0]["token_configured"], true);
+        assert!(!listed.to_string().contains("secret-token"));
+
+        let config: Value =
+            serde_json::from_str(&fs::read_to_string(data.join("config.json")).unwrap()).unwrap();
+        assert_eq!(
+            config["mcpServers"]["pom-custom-research"]["headers"]["Authorization"],
+            "Bearer secret-token"
+        );
+        assert_eq!(
+            config["mcpServers"]["pom"]["url"],
+            "http://127.0.0.1:8080/mcp"
+        );
+        assert_eq!(
+            config["mcpServers"]["keep"]["url"],
+            "https://keep.example/mcp"
+        );
+        assert_eq!(config["theme"], "dark");
+
+        assert!(remove_custom_mcp_server(&data, "pom").is_err());
+        assert!(remove_custom_mcp_server(&data, "research").unwrap());
+        assert!(!remove_custom_mcp_server(&data, "research").unwrap());
+        let config: Value =
+            serde_json::from_str(&fs::read_to_string(data.join("config.json")).unwrap()).unwrap();
+        assert!(config["mcpServers"].get("pom-custom-research").is_none());
+        assert!(config["mcpServers"].get("pom").is_some());
+        let _ = fs::remove_dir_all(data);
+    }
+
+    #[test]
+    fn removing_pom_mcp_keeps_other_servers() {
+        let data = temp("remove-pom-mcp");
+        register_pom_mcp(&data, "http://127.0.0.1:8080/mcp", "local-secret").unwrap();
+        add_custom_mcp_server(
+            &data,
+            "research",
+            "https://mcp.example.com",
+            "remote-secret",
+        )
+        .unwrap();
+        assert!(remove_pom_mcp(&data).unwrap());
+        assert!(!remove_pom_mcp(&data).unwrap());
+        let config: Value =
+            serde_json::from_str(&fs::read_to_string(data.join("config.json")).unwrap()).unwrap();
+        assert!(config["mcpServers"].get("pom").is_none());
+        assert!(config["mcpServers"].get("pom-custom-research").is_some());
+        let _ = fs::remove_dir_all(data);
+    }
+
+    #[test]
+    fn custom_mcp_server_validation_rejects_reserved_names_and_unsafe_urls() {
+        let data = temp("custom-mcp-invalid");
+        assert!(add_custom_mcp_server(&data, "pom", "https://mcp.example.com", "").is_err());
+        assert!(add_custom_mcp_server(&data, "Upper", "https://mcp.example.com", "").is_err());
+        assert!(add_custom_mcp_server(&data, "bad", "file:///tmp/mcp", "").is_err());
+        assert!(
+            add_custom_mcp_server(&data, "bad", "https://user:pass@mcp.example.com", "").is_err()
+        );
+        assert!(add_custom_mcp_server(&data, "ok", "https://mcp.example.com", " ").is_ok());
+        assert!(add_custom_mcp_server(&data, "ok", "https://other.example.com", "").is_err());
+        let _ = fs::remove_dir_all(data);
     }
 
     fn temp(name: &str) -> PathBuf {
