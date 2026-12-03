@@ -33,7 +33,7 @@ guide: `docs/getting-started.md`; agent notes: `AGENTS.md`.
 POM supplies OpenMausBot with a dedicated node-local `/mcp` key through
 `host.configure`; it is distinct from the inference key and is never entered
 or returned by the plugin UI. OpenMausBot registers the POM server automatically.
-The **MCP servers** button in the plugin screen lets the node's admin add or
+The **MCP servers** button (a server icon on the window title bar, beside the phone icon of Phone access) lets the node's admin add or
 remove additional streamable-HTTP MCP endpoints, with an optional Bearer token.
 Other OpenMausBot settings and MCP entries are preserved; credentials are
 redacted from the management RPC and stored in the private config file.

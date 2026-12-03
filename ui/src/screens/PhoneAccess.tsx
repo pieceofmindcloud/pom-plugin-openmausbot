@@ -19,7 +19,7 @@ const message = (reason: unknown) => (reason instanceof Error ? reason.message :
  * plus the local network. Saving restarts the server; pairing itself happens
  * in OpenMausBot's own Settings, which then shows a QR the phone app accepts.
  */
-export function PhoneAccess({ onClose }: { onClose: () => void }) {
+export function PhoneAccess({ onClose, top = false }: { onClose: () => void; top?: boolean }) {
   const { t } = usePluginI18n();
   const { Button } = ui();
   const [access, setAccess] = useState<Access | null>(null);
@@ -77,7 +77,7 @@ export function PhoneAccess({ onClose }: { onClose: () => void }) {
   const blocked = needsSignIn || (way === "tailscale" && !access?.tailscale_installed);
 
   return (
-    <div className="pb-sheet" role="dialog" aria-label={t("access.title")}>
+    <div className={top ? "pb-sheet pb-sheet-top" : "pb-sheet"} role="dialog" aria-label={t("access.title")}>
       <div className="pb-sheet-head">
         <strong>{t("access.title")}</strong>
         <button type="button" className="pb-close" onClick={onClose} aria-label={t("access.close")}>×</button>

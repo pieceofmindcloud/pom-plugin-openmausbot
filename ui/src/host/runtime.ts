@@ -95,7 +95,11 @@ type ScopedApi = {
   };
   rpc?: <T = unknown>(op: string, params?: unknown) => Promise<T>;
   loader?: HostLoader;
+  window?: { setActions: (actions: WindowAction[], onAction: (id: string) => void) => () => void };
 };
+
+/** A button on the right of the window title bar (host version 10). */
+export type WindowAction = { id: string; label: string; icon?: string; active?: boolean };
 
 type LoaderText = { title?: string; message?: string };
 
@@ -128,7 +132,7 @@ function maybeHost(): PomHost | undefined {
   return (globalThis as typeof globalThis & { __POM_HOST__?: PomHost }).__POM_HOST__;
 }
 
-/** The host SDK version: 2 events, 4 RPC, 5 `ui.Tabs`, 6 `ready()`, 7 the loader. */
+/** The host SDK version: 2 events, 4 RPC, 5 `ui.Tabs`, 6 `ready()`, 7 the loader, 10 title bar buttons. */
 export function hostVersion(): number {
   return maybeHost()?.version ?? 1;
 }
@@ -274,6 +278,16 @@ export const loader: HostLoader = {
   success: (request = {}) => scoped()?.loader?.success(request) ?? noLoader(),
   hide: () => scoped()?.loader?.hide() ?? noLoader(),
 };
+
+/**
+ * Puts `actions` on the right of the screen's window title bar (host version
+ * 10). Returns the function that removes them, or `null` on an older host,
+ * where the screen keeps its own buttons.
+ */
+export function setWindowActions(actions: WindowAction[], onAction: (id: string) => void): (() => void) | null {
+  const api = scoped();
+  return typeof api?.window?.setActions === "function" ? api.window.setActions(actions, onAction) : null;
+}
 
 /** "Try again" on the loader's error. Returns the unsubscribe function. */
 export function onLoaderRetry(handler: () => void): () => void {

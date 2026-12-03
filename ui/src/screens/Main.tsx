@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
 import { PhoneAccess } from "./PhoneAccess";
-import { hostVersion, loader, onLoaderRetry, rpc, ui, usePluginI18n } from "../host/runtime";
+import { hostVersion, loader, onLoaderRetry, rpc, setWindowActions, ui, usePluginI18n } from "../host/runtime";
 
 type Step = "node" | "packages" | "connect";
 type Status = {
@@ -130,6 +130,33 @@ export function Main() {
     }
   }, [status, install]);
 
+  // Host version 10: the two preferences live on the window's title bar, not over the app.
+  const ready = status?.status === "ready";
+  const [titleBar, setTitleBar] = useState(false);
+  const mcpLabel = translate("mcp.open");
+  const phoneLabel = translate("access.open");
+  const openMcp = useCallback(() => {
+    setPhoneOpen(false);
+    setMcpOpen((open) => !open);
+    void loadMcpServers();
+  }, [loadMcpServers]);
+  const openPhone = useCallback(() => {
+    setMcpOpen(false);
+    setPhoneOpen((open) => !open);
+  }, []);
+  useEffect(() => {
+    if (!ready) return;
+    const clear = setWindowActions(
+      [
+        { id: "mcp", label: mcpLabel, icon: "server", active: mcpOpen },
+        { id: "phone", label: phoneLabel, icon: "phone", active: phoneOpen },
+      ],
+      (id) => (id === "mcp" ? openMcp() : id === "phone" ? openPhone() : undefined),
+    );
+    setTitleBar(clear !== null);
+    return () => clear?.();
+  }, [ready, mcpLabel, phoneLabel, mcpOpen, phoneOpen, openMcp, openPhone]);
+
   const frameLoaded = () => {
     opened.current = true;
     void (installed.current ? loader.success() : loader.hide());
@@ -142,15 +169,15 @@ export function Main() {
   }
   return (
     <div className="pb-page pb-stack">
-      {status?.status === "ready" ? (
+      {ready && !titleBar ? (
         <>
           <button type="button" className="pb-mcp-open" onClick={() => { setMcpOpen(true); void loadMcpServers(); }}>{translate("mcp.open")}</button>
           <button type="button" className="pb-phone" onClick={() => setPhoneOpen(true)}>{translate("access.open")}</button>
         </>
       ) : null}
-      {phoneOpen ? <PhoneAccess onClose={() => setPhoneOpen(false)} /> : null}
+      {phoneOpen ? <PhoneAccess top={titleBar} onClose={() => setPhoneOpen(false)} /> : null}
       {mcpOpen ? (
-        <section className="pb-mcp-sheet" role="dialog" aria-modal="false" aria-labelledby="pb-mcp-title">
+        <section className={titleBar ? "pb-mcp-sheet pb-sheet-top" : "pb-mcp-sheet"} role="dialog" aria-modal="false" aria-labelledby="pb-mcp-title">
           <div className="pb-mcp-head">
             <h2 id="pb-mcp-title">{translate("mcp.title")}</h2>
             <button type="button" className="pb-close" onClick={() => setMcpOpen(false)} aria-label={translate("mcp.close")}>×</button>
