@@ -23,7 +23,7 @@ These links live while OpenMausBot runs: it opens on demand, so events of an age
 
 ## Add your own MCP servers
 
-Open **MCP servers** in the top-right of this POM screen. Enter a lowercase server ID, its remote streamable-HTTP URL, and an optional Bearer token. The server is saved in OpenMausBot's `mcpServers` config, and the app restarts to load it. Existing entries and other OpenMausBot settings are kept. The token is stored in the private config file, and the management list never sends it back to the browser. Remove a server from the same panel; the built-in **pom** connection is managed by POM and is not removable there.
+Use OpenMausBot's own MCP settings inside the app. The built-in **pom** connection is managed by POM: leave it as it is.
 
 ## Access and safety
 

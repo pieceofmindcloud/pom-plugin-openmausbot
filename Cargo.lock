@@ -1029,7 +1029,6 @@ dependencies = [
  "tar",
  "tokio",
  "ureq",
- "url",
  "zip",
 ]
 

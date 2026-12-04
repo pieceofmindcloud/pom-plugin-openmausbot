@@ -106,33 +106,12 @@ impl Plugin {
                 request["params"]["name"].as_str().unwrap_or_default(),
                 &request["params"]["arguments"],
             ),
-            // MCP server configuration may contain remote credentials. Only
-            // this node's admin operator can read metadata or change it.
-            "rpc.mcp_servers" | "rpc.mcp_server.add" | "rpc.mcp_server.remove"
-                if !operator(request) =>
-            {
-                Err("only the admin operator manages MCP servers".into())
-            }
-            "rpc.mcp_servers" => self.supervisor.mcp_servers(),
-            "rpc.mcp_server.add" => self.supervisor.add_mcp_server(
-                request["params"]["name"].as_str().unwrap_or_default(),
-                request["params"]["url"].as_str().unwrap_or_default(),
-                request["params"]["token"].as_str().unwrap_or_default(),
-            ),
-            "rpc.mcp_server.remove" => self
-                .supervisor
-                .remove_mcp_server(request["params"]["name"].as_str().unwrap_or_default()),
             "rpc.account.code" => self
                 .supervisor
                 .login_code(request["params"]["code"].as_str().unwrap_or_default()),
             _ => Err("unknown operation".into()),
         }
     }
-}
-
-/// The admin profile asking from a screen, not another plugin.
-fn operator(request: &Value) -> bool {
-    request["profile"] == "admin" && request.get("caller_plugin").is_none()
 }
 
 /// `<directory of POM_PLUGIN_DB>/<plugin_code>`: fixed files of this plugin
@@ -224,20 +203,6 @@ mod tests {
             .query(&json!({"operation": "host.services"}))
             .unwrap();
         assert_eq!(services["services"][0]["kind"], "agent");
-    }
-
-    #[test]
-    fn only_the_admin_operator_manages_custom_mcp_servers() {
-        let plugin = Plugin::new(&Value::Null).unwrap();
-        for request in [
-            json!({"operation": "rpc.mcp_servers", "profile": "worker"}),
-            json!({"operation": "rpc.mcp_servers"}),
-            json!({"operation": "rpc.mcp_server.add", "profile": "admin", "caller_plugin": "harness", "params": {"name": "x", "url": "https://example.com"}}),
-            json!({"operation": "rpc.mcp_server.remove", "profile": "visitor", "params": {"name": "x"}}),
-        ] {
-            let error = plugin.query(&request).unwrap_err();
-            assert!(error.contains("admin operator"), "{request}: {error}");
-        }
     }
 
     #[test]

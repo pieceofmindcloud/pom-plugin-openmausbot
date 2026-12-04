@@ -239,40 +239,6 @@ impl Supervisor {
         self.cli.lock().unwrap().clone()
     }
 
-    /// The MCP servers managed by the operator. Secret headers are redacted.
-    pub fn mcp_servers(&self) -> Result<Value, String> {
-        let base = plugin_directory()?;
-        let data = self.data_directory(&base);
-        installer::custom_mcp_servers(&data)
-    }
-
-    pub fn add_mcp_server(
-        self: &Arc<Self>,
-        name: &str,
-        url: &str,
-        token: &str,
-    ) -> Result<Value, String> {
-        let base = plugin_directory()?;
-        let data = self.data_directory(&base);
-        installer::add_custom_mcp_server(&data, name, url, token)?;
-        if installer::install_mode(&base) == InstallMode::Installed {
-            self.restart();
-        }
-        self.mcp_servers()
-    }
-
-    pub fn remove_mcp_server(self: &Arc<Self>, name: &str) -> Result<Value, String> {
-        let base = plugin_directory()?;
-        let data = self.data_directory(&base);
-        if !installer::remove_custom_mcp_server(&data, name)? {
-            return Err("No custom MCP server with this name exists".into());
-        }
-        if installer::install_mode(&base) == InstallMode::Installed {
-            self.restart();
-        }
-        self.mcp_servers()
-    }
-
     /// The CLI, the harness event session and the room watcher, once the
     /// server answers on `port`.
     fn start_links(&self, base: &Path, home: &Path, port: u16, mcp: Option<(String, String)>) {
