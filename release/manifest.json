@@ -122,6 +122,36 @@
           ],
           "additionalProperties": false
         }
+      },
+      {
+        "name": "set_model",
+        "description": "Change an idle bot's model. model is a POM model id from pom.list_models (deployments and model@provider), served through OpenMausBot's pom instance unless instance names another.",
+        "input_schema": {
+          "type": "object",
+          "properties": {
+            "bot": {
+              "type": "string",
+              "description": "Bot name or id"
+            },
+            "model": {
+              "type": "string",
+              "description": "Model id, e.g. from pom.list_models"
+            },
+            "instance": {
+              "type": "string",
+              "description": "OpenMausBot model instance; pom when left out"
+            },
+            "effort": {
+              "type": "string",
+              "description": "Reasoning effort (optional)"
+            }
+          },
+          "required": [
+            "bot",
+            "model"
+          ],
+          "additionalProperties": false
+        }
       }
     ]
   }

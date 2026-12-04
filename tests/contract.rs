@@ -281,6 +281,7 @@ fn release_manifest_tools_follow_the_node_contract() {
             "read_room",
             "run",
             "send",
+            "set_model",
             "wait_run"
         ])
     );

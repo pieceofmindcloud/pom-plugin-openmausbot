@@ -142,7 +142,7 @@ fn verb(run: Runner, args: &[&str]) -> Value {
 pub fn call(cli: Option<&Cli>, name: &str, arguments: &Value) -> Result<Value, String> {
     if !matches!(
         name,
-        "list_bots" | "list_rooms" | "send" | "run" | "read_room" | "wait_run"
+        "list_bots" | "list_rooms" | "send" | "run" | "read_room" | "wait_run" | "set_model"
     ) {
         return Err(format!("unknown tool: {name}"));
     }
@@ -254,6 +254,25 @@ fn tool(cli: Runner, name: &str, arguments: &Value) -> Result<Value, String> {
                 .as_str()
                 .filter(|since| !since.is_empty());
             reply(read_since(&value, since), false)
+        }
+        "set_model" => {
+            let bot = checked_name(arguments, "bot")?;
+            let model = checked_name(arguments, "model")?;
+            // A POM model id (`pom.list_models`) goes through the `pom` instance.
+            let instance = match arguments["instance"].as_str().map(str::trim) {
+                Some(instance) if !instance.is_empty() => checked_name(arguments, "instance")?,
+                _ => crate::installer::POM_INSTANCE,
+            };
+            let target = format!("{instance}/{model}");
+            let mut args = vec!["set-model", bot, "--model", &target];
+            let effort = match arguments["effort"].as_str().map(str::trim) {
+                Some(effort) if !effort.is_empty() => Some(checked_name(arguments, "effort")?),
+                _ => None,
+            };
+            if let Some(effort) = effort {
+                args.extend(["--effort", effort]);
+            }
+            verb(cli, &args)
         }
         _ => unreachable!(),
     })
@@ -525,6 +544,36 @@ pub mod tests {
         );
         assert_eq!(args, ["messages", "Launch", "--limit", "200"]);
         assert_eq!(answer_json(&answer)["cursor"], "b");
+        let (_, args) = with_stand_in(
+            "set_model",
+            json!({"bot": "Ada", "model": "deepseek-v4-pro@deepseek"}),
+            ok(),
+        );
+        assert_eq!(
+            args,
+            [
+                "set-model",
+                "Ada",
+                "--model",
+                "pom/deepseek-v4-pro@deepseek"
+            ]
+        );
+        let (_, args) = with_stand_in(
+            "set_model",
+            json!({"bot": "Ada", "model": "m", "instance": "claude", "effort": "high"}),
+            ok(),
+        );
+        assert_eq!(
+            args,
+            [
+                "set-model",
+                "Ada",
+                "--model",
+                "claude/m",
+                "--effort",
+                "high"
+            ]
+        );
     }
 
     #[test]
