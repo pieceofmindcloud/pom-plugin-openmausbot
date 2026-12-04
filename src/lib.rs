@@ -136,8 +136,7 @@ fn operator(request: &Value) -> bool {
 }
 
 /// `<directory of POM_PLUGIN_DB>/<plugin_code>`: fixed files of this plugin
-/// (downloaded runtimes, logs, databases). Dynamic user data goes to the
-/// workspace instead (`Context::workspace_state_dir`).
+/// (downloaded runtimes, logs, databases) and OpenMausBot's data (`data/`).
 pub fn plugin_directory() -> Result<PathBuf, String> {
     let parent = std::env::var_os("POM_PLUGIN_DB")
         .map(PathBuf::from)

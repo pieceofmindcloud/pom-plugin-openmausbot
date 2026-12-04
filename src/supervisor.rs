@@ -324,12 +324,11 @@ impl Supervisor {
         });
     }
 
+    /// OpenMausBot's data lives in the plugin's own folder, out of the
+    /// person's workspace. A data folder an earlier release kept in the
+    /// workspace (`<workspace>/.openmausbot`) moves here once, in `start`.
     fn data_directory(&self, base: &Path) -> PathBuf {
-        self.context
-            .lock()
-            .unwrap()
-            .workspace_state_dir()
-            .unwrap_or_else(|| base.join("data"))
+        base.join("data")
     }
 
     fn start(self: &Arc<Self>) -> Result<(), String> {
@@ -339,6 +338,11 @@ impl Supervisor {
         let _ = fs::remove_file(base.join(LEGACY_POM_MCP_KEY_FILE));
         self.stop();
         let data = self.data_directory(&base);
+        // Only here, with the server stopped.
+        let legacy = self.context.lock().unwrap().workspace_state_dir();
+        if let Some(legacy) = legacy {
+            move_legacy_data(&legacy, &data);
+        }
         let home = data.join("home");
         fs::create_dir_all(&home).map_err(|_| "Cannot create OpenMausBot data directory")?;
         private_directory(&data)?;
@@ -388,6 +392,7 @@ impl Supervisor {
         };
 
         self.set("starting", "Starting OpenMausBot");
+        clear_foreign_lease(&data, &host_name());
         let access = Access::load(&base);
         let port = if access.exposed() {
             fixed_port(access.port, access.lan)?
@@ -632,6 +637,67 @@ fn private_directory(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// OpenMausBot's lock on its data folder (upstream `acquireDataDirLease`).
+const LEASE_FILE: &str = "openmausbot-server.lease";
+
+/// Moves `legacy` to `data` when `data` holds nothing yet; otherwise leaves
+/// both alone (the plugin's folder wins).
+fn move_legacy_data(legacy: &Path, data: &Path) {
+    if !legacy.is_dir() {
+        return;
+    }
+    let empty = |path: &Path| {
+        fs::read_dir(path).map_or(true, |mut entries| {
+            entries.all(|entry| entry.is_ok_and(|entry| entry.file_name() == "home"))
+        })
+    };
+    if data.exists() && !empty(data) {
+        return;
+    }
+    if data.exists() {
+        let _ = fs::remove_dir_all(data);
+    }
+    if let Some(parent) = data.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    // Same filesystem in practice (a rename); a failed move keeps the old folder in use next time.
+    let _ = fs::rename(legacy, data);
+}
+
+/// This machine's (or container's) host name, as OpenMausBot records it.
+fn host_name() -> String {
+    #[cfg(unix)]
+    {
+        let mut buffer = [0u8; 256];
+        if unsafe { libc::gethostname(buffer.as_mut_ptr().cast(), buffer.len()) } == 0 {
+            let end = buffer
+                .iter()
+                .position(|byte| *byte == 0)
+                .unwrap_or(buffer.len());
+            return String::from_utf8_lossy(&buffer[..end]).into_owned();
+        }
+    }
+    std::env::var("COMPUTERNAME").unwrap_or_default()
+}
+
+/// The data folder is this plugin's own, so a lease another host name wrote
+/// is a server that is gone: a container recreated with a new name leaves
+/// one, and OpenMausBot refuses to start over it. A lease of this host stays:
+/// OpenMausBot checks its process itself.
+fn clear_foreign_lease(data: &Path, host: &str) {
+    let path = data.join(LEASE_FILE);
+    let Ok(text) = fs::read_to_string(&path) else {
+        return;
+    };
+    let owner = serde_json::from_str::<serde_json::Value>(&text)
+        .ok()
+        .and_then(|lease| lease["host"].as_str().map(str::to_owned));
+    if host.is_empty() || owner.as_deref() == Some(host) {
+        return;
+    }
+    let _ = fs::remove_file(path);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -672,5 +738,37 @@ mod tests {
         assert_eq!(supervisor.begin_launch(), Some(true));
         assert_eq!(supervisor.status().phase, "starting");
         assert_eq!(supervisor.begin_launch(), None);
+    }
+
+    #[test]
+    fn a_lease_of_another_host_is_removed_and_ours_is_kept() {
+        let data = std::env::temp_dir().join(format!("omb-lease-{}", std::process::id()));
+        fs::create_dir_all(&data).unwrap();
+        let lease = data.join(LEASE_FILE);
+        fs::write(&lease, r#"{"pid":1,"host":"old-container"}"#).unwrap();
+        clear_foreign_lease(&data, "new-container");
+        assert!(!lease.exists());
+        fs::write(&lease, r#"{"pid":1,"host":"new-container"}"#).unwrap();
+        clear_foreign_lease(&data, "new-container");
+        assert!(lease.exists());
+        let _ = fs::remove_dir_all(&data);
+    }
+
+    #[test]
+    fn workspace_data_moves_into_the_plugin_folder_once() {
+        let root = std::env::temp_dir().join(format!("omb-move-{}", std::process::id()));
+        let legacy = root.join("workspace/.openmausbot");
+        let data = root.join("plugin/data");
+        fs::create_dir_all(&legacy).unwrap();
+        fs::write(legacy.join("config.json"), "{}").unwrap();
+        fs::create_dir_all(data.join("home")).unwrap();
+        move_legacy_data(&legacy, &data);
+        assert!(data.join("config.json").is_file());
+        assert!(!legacy.exists());
+        fs::create_dir_all(&legacy).unwrap();
+        fs::write(legacy.join("config.json"), "old").unwrap();
+        move_legacy_data(&legacy, &data);
+        assert_eq!(fs::read_to_string(data.join("config.json")).unwrap(), "{}");
+        let _ = fs::remove_dir_all(&root);
     }
 }
