@@ -606,8 +606,12 @@ fn private_directory(path: &Path) -> Result<(), String> {
 /// OpenMausBot's lock on its data folder (upstream `acquireDataDirLease`).
 const LEASE_FILE: &str = "openmausbot-server.lease";
 
-/// Moves `legacy` to `data` when `data` holds nothing yet; otherwise leaves
-/// both alone (the plugin's folder wins).
+/// Moves the workspace's `legacy` folder to `data`. A `data` that already
+/// holds files (a start before the move) is kept aside as
+/// `data.before-workspace-move`, never deleted. The workspace and the plugin
+/// folder are often different mounts (a container), where a rename fails: the
+/// folder is then copied, and the old one renamed `.openmausbot.moved` only
+/// after the copy succeeded.
 fn move_legacy_data(legacy: &Path, data: &Path) {
     if !legacy.is_dir() {
         return;
@@ -617,17 +621,48 @@ fn move_legacy_data(legacy: &Path, data: &Path) {
             entries.all(|entry| entry.is_ok_and(|entry| entry.file_name() == "home"))
         })
     };
-    if data.exists() && !empty(data) {
-        return;
-    }
     if data.exists() {
-        let _ = fs::remove_dir_all(data);
+        if empty(data) {
+            let _ = fs::remove_dir_all(data);
+        } else {
+            let aside = data.with_file_name("data.before-workspace-move");
+            if aside.exists() || fs::rename(data, &aside).is_err() {
+                return;
+            }
+        }
     }
     if let Some(parent) = data.parent() {
         let _ = fs::create_dir_all(parent);
     }
-    // Same filesystem in practice (a rename); a failed move keeps the old folder in use next time.
-    let _ = fs::rename(legacy, data);
+    if fs::rename(legacy, data).is_ok() {
+        return;
+    }
+    if copy_tree(legacy, data).is_ok() {
+        let _ = fs::rename(legacy, legacy.with_file_name(".openmausbot.moved"));
+    } else {
+        // A half copy must not be taken for the data next time.
+        let _ = fs::remove_dir_all(data);
+    }
+}
+
+/// Copies a folder with its files, folders and symlinks.
+fn copy_tree(from: &Path, to: &Path) -> std::io::Result<()> {
+    fs::create_dir_all(to)?;
+    fs::set_permissions(to, fs::metadata(from)?.permissions())?;
+    for entry in fs::read_dir(from)? {
+        let entry = entry?;
+        let kind = entry.file_type()?;
+        let target = to.join(entry.file_name());
+        if kind.is_dir() {
+            copy_tree(&entry.path(), &target)?;
+        } else if kind.is_symlink() {
+            #[cfg(unix)]
+            std::os::unix::fs::symlink(fs::read_link(entry.path())?, &target)?;
+        } else {
+            fs::copy(entry.path(), &target)?;
+        }
+    }
+    Ok(())
 }
 
 /// This machine's (or container's) host name, as OpenMausBot records it.
@@ -733,8 +768,20 @@ mod tests {
         assert!(!legacy.exists());
         fs::create_dir_all(&legacy).unwrap();
         fs::write(legacy.join("config.json"), "old").unwrap();
+        fs::create_dir_all(legacy.join("bots")).unwrap();
         move_legacy_data(&legacy, &data);
-        assert_eq!(fs::read_to_string(data.join("config.json")).unwrap(), "{}");
+        // The workspace's data wins; what started without it is kept aside.
+        assert_eq!(fs::read_to_string(data.join("config.json")).unwrap(), "old");
+        assert!(data.join("bots").is_dir());
+        assert_eq!(
+            fs::read_to_string(root.join("plugin/data.before-workspace-move/config.json")).unwrap(),
+            "{}"
+        );
+        let copied = root.join("copy");
+        fs::create_dir_all(root.join("tree/a")).unwrap();
+        fs::write(root.join("tree/a/f"), "x").unwrap();
+        copy_tree(&root.join("tree"), &copied).unwrap();
+        assert_eq!(fs::read_to_string(copied.join("a/f")).unwrap(), "x");
         let _ = fs::remove_dir_all(&root);
     }
 }
