@@ -6,6 +6,12 @@
 //! The CLI is `node cli.js <verb> ... --json` with the same cleared
 //! environment as the server (`TMPDIR` kept) and `OMB_PORT` naming the
 //! server's loopback port; OpenMausBot trusts its owner on loopback.
+//!
+//! `send` to a bot is the exception: it posts to the server's own API on that
+//! loopback port (`Server`) with `followUp: "queue"`, which the CLI cannot
+//! say. A message that reaches a bot while it works then waits for the turn
+//! to end instead of being steered into it, where the bot's model took the
+//! newest words as the whole request and dropped the earlier one.
 
 use crate::context::HostApi;
 use serde_json::{json, Value};
@@ -37,6 +43,47 @@ pub struct Cli {
 }
 
 impl Cli {
+    /// The server's loopback base URL, from the `OMB_PORT` the CLI gets.
+    pub fn base_url(&self) -> Option<String> {
+        self.env
+            .iter()
+            .find(|(key, _)| key == "OMB_PORT")
+            .and_then(|(_, port)| port.to_str())
+            .and_then(|port| port.trim().parse::<u16>().ok())
+            .map(|port| format!("http://127.0.0.1:{port}"))
+    }
+
+    /// One call to the server's API on loopback, as the CLI makes it (no
+    /// token: OpenMausBot trusts its owner on loopback), within `CLI_TIMEOUT`.
+    pub fn api(&self, method: &str, path: &str, body: Option<&Value>) -> Result<Value, String> {
+        let base = self
+            .base_url()
+            .ok_or("OpenMausBot's port is not known yet: open it in POM first")?;
+        let agent = ureq::AgentBuilder::new()
+            .timeout(CLI_TIMEOUT)
+            .redirects(0)
+            .build();
+        let request = agent.request(method, &format!("{base}{path}"));
+        let response = match body {
+            Some(body) => request.send_json(body.clone()),
+            None => request.call(),
+        };
+        match response {
+            Ok(response) => response
+                .into_json::<Value>()
+                .map_err(|error| format!("openmausbot answered something unreadable: {error}")),
+            Err(ureq::Error::Status(code, response)) => {
+                let body = response.into_json::<Value>().unwrap_or(Value::Null);
+                let message = body["error"]
+                    .as_str()
+                    .map(str::to_string)
+                    .unwrap_or_else(|| format!("openmausbot answered HTTP {code}"));
+                Err(message)
+            }
+            Err(error) => Err(format!("cannot reach openmausbot: {error}")),
+        }
+    }
+
     /// Runs one verb with `--json` and returns its JSON document and exit code.
     pub fn run(&self, args: &[&str]) -> Result<(Value, i32), String> {
         self.run_for(args, CLI_TIMEOUT)
@@ -165,7 +212,14 @@ pub fn call(
             true,
         ));
     };
-    let answer = call_with(&|args: &[&str]| cli.run(args), name, arguments)?;
+    let server = |method: &str, path: &str, body: Option<&Value>| cli.api(method, path, body);
+    // without the server's port (an older setup) `send` stays on the CLI
+    let api: Option<Server> = if cli.base_url().is_some() {
+        Some(&server)
+    } else {
+        None
+    };
+    let answer = call_with_server(&|args: &[&str]| cli.run(args), api, name, arguments)?;
     if let (Some(host), "run", Some(run_id)) = (host, name, started_run(&answer)) {
         let bot = arguments["bot"].as_str().unwrap_or_default().to_string();
         crate::runs::watch(cli.clone(), host.clone(), run_id, bot);
@@ -186,15 +240,85 @@ fn started_run(answer: &Value) -> Option<String> {
 /// What runs one CLI verb: `Cli::run` in production, a stand-in in tests.
 pub type Runner<'a> = &'a dyn Fn(&[&str]) -> Result<(Value, i32), String>;
 
-/// `call` with the CLI behind `run`.
+/// What makes one call to the server's API: `Cli::api` in production, a stand-in in tests.
+pub type Server<'a> = &'a dyn Fn(&str, &str, Option<&Value>) -> Result<Value, String>;
+
+/// `call` with the CLI behind `run` and no server API (`send` goes through the CLI).
+#[cfg(test)]
 pub fn call_with(run: Runner, name: &str, arguments: &Value) -> Result<Value, String> {
-    match tool(run, name, arguments) {
+    call_with_server(run, None, name, arguments)
+}
+
+/// `call` with the CLI behind `run` and the server's API behind `server`.
+pub fn call_with_server(
+    run: Runner,
+    server: Option<Server>,
+    name: &str,
+    arguments: &Value,
+) -> Result<Value, String> {
+    match tool(run, server, name, arguments) {
         Ok(value) => Ok(value),
         Err(error) => Ok(reply(json!(error), true)),
     }
 }
 
-fn tool(cli: Runner, name: &str, arguments: &Value) -> Result<Value, String> {
+/// `send` to a bot through the server's API: the bot's current conversation,
+/// queued behind a turn that is running (`followUp: "queue"`). The bot is
+/// named by id or by name, as the CLI takes it.
+fn send_queued(server: Server, bot: &str, text: &str) -> Result<Value, String> {
+    let fleet = server("GET", "/api/bots?messages=0", None)?;
+    let bots = fleet["bots"].as_array().cloned().unwrap_or_default();
+    let found = bots
+        .iter()
+        .find(|candidate| candidate["id"].as_str() == Some(bot))
+        .or_else(|| {
+            bots.iter().find(|candidate| {
+                candidate["name"]
+                    .as_str()
+                    .is_some_and(|name| name.eq_ignore_ascii_case(bot))
+            })
+        })
+        .ok_or_else(|| format!("no bot named {bot}"))?;
+    let id = found["id"].as_str().ok_or("the bot has no id")?;
+    let thread = found["threadId"]
+        .as_str()
+        .ok_or("the bot has no open conversation")?;
+    let path = format!("/api/bots/{}/messages", url_segment(id));
+    let receipt = server(
+        "POST",
+        &path,
+        Some(&json!({"text": text, "threadId": thread, "followUp": "queue"})),
+    )?;
+    let mut answer = json!({"success": true, "botId": id, "taskId": thread});
+    if receipt["queued"] == true {
+        // the bot is working: the message waits for its turn to end
+        answer["queued"] = json!(true);
+    }
+    if let Some(message) = receipt["message"]["id"].as_str() {
+        answer["messageId"] = json!(message);
+    }
+    Ok(answer)
+}
+
+/// One path segment, percent-encoded.
+fn url_segment(value: &str) -> String {
+    value
+        .bytes()
+        .map(|byte| match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                (byte as char).to_string()
+            }
+            other => format!("%{other:02X}"),
+        })
+        .collect()
+}
+
+fn tool(
+    cli: Runner,
+    server: Option<Server>,
+    name: &str,
+    arguments: &Value,
+) -> Result<Value, String> {
     Ok(match name {
         "list_bots" => verb(cli, &["bots", "list"]),
         "list_rooms" => verb(cli, &["channels"]),
@@ -211,7 +335,13 @@ fn tool(cli: Runner, name: &str, arguments: &Value) -> Result<Value, String> {
                     let addressed = format!("@{bot} {text}");
                     verb(cli, &["send", room, "--text", &addressed])
                 }
-                None => verb(cli, &["send", bot, "--text", text]),
+                None => match server {
+                    Some(server) => match send_queued(server, bot, text) {
+                        Ok(answer) => reply(answer, false),
+                        Err(error) => reply(json!(error), true),
+                    },
+                    None => verb(cli, &["send", bot, "--text", text]),
+                },
             }
         }
         "run" => {
@@ -552,6 +682,75 @@ pub mod tests {
         let answer = call_with(&run, name, &arguments).unwrap();
         let args = seen.borrow().clone();
         (answer, args)
+    }
+
+    #[test]
+    fn send_to_a_bot_queues_behind_its_running_turn() {
+        let calls = std::cell::RefCell::new(Vec::new());
+        let server = |method: &str, path: &str, body: Option<&Value>| {
+            calls
+                .borrow_mut()
+                .push((method.to_string(), path.to_string(), body.cloned()));
+            Ok(if method == "GET" {
+                json!({"bots": [
+                    {"id": "b1", "name": "Other", "threadId": "t0"},
+                    {"id": "b 2", "name": "OpenMausBot", "threadId": "t9"},
+                ]})
+            } else {
+                json!({"ok": true, "queued": true, "queueId": "q1"})
+            })
+        };
+        let ran = std::cell::Cell::new(false);
+        let run = |_: &[&str]| {
+            ran.set(true);
+            Ok((json!({}), 0))
+        };
+        let answer = call_with_server(
+            &run,
+            Some(&server),
+            "send",
+            &json!({"bot": "openmausbot", "text": "a previsão do tempo"}),
+        )
+        .unwrap();
+        assert_eq!(answer["is_error"], false);
+        assert!(!ran.get(), "the CLI cannot ask to queue: the API is used");
+        let calls = calls.borrow();
+        assert_eq!(calls[0].1, "/api/bots?messages=0");
+        assert_eq!(calls[1].0, "POST");
+        assert_eq!(calls[1].1, "/api/bots/b%202/messages");
+        assert_eq!(
+            calls[1].2,
+            Some(json!({"text": "a previsão do tempo", "threadId": "t9", "followUp": "queue"}))
+        );
+        let reported = answer_json(&answer);
+        assert_eq!(reported["queued"], true);
+        assert_eq!(reported["taskId"], "t9");
+    }
+
+    #[test]
+    fn send_to_an_unknown_bot_is_a_tool_error() {
+        let server = |_: &str, _: &str, _: Option<&Value>| Ok(json!({"bots": []}));
+        let run = |_: &[&str]| Ok((json!({}), 0));
+        let answer = call_with_server(
+            &run,
+            Some(&server),
+            "send",
+            &json!({"bot": "Ada", "text": "x"}),
+        )
+        .unwrap();
+        assert_eq!(answer["is_error"], true);
+    }
+
+    #[test]
+    fn the_server_url_comes_from_omb_port() {
+        let cli = Cli {
+            program: PathBuf::from("node"),
+            prefix: vec![],
+            env: vec![("OMB_PORT".into(), "41234".into())],
+        };
+        assert_eq!(cli.base_url().as_deref(), Some("http://127.0.0.1:41234"));
+        let none = Cli { env: vec![], ..cli };
+        assert!(none.base_url().is_none());
     }
 
     fn answer_json(answer: &Value) -> Value {
