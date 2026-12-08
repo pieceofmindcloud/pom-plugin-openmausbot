@@ -36,7 +36,9 @@ Closing the plugin from the menu stops the server and everything it started (bot
 By default OpenMausBot is reachable only through POM. To use the OpenMausBot phone app, open **Phone access** (bottom right of the screen) and choose:
 
 - **MausBot tunnel**: a free public HTTPS address from OpenMausBot. Sign in to an OpenMausBot account right there (an 8-digit code arrives by email). Traffic passes through OpenMausBot's servers.
-- **Tailscale**: only devices on your tailnet. Tailscale must be installed and signed in where the node runs (inside the container, in Docker) and on the phone.
+- **Tailscale**: only devices on your tailnet. Tailscale must be installed and signed in where the node runs (inside the container, in Docker) and on the phone. On Linux, allow the node's user once with `sudo tailscale set --operator=$USER`.
+
+If the access you chose fails to start, OpenMausBot still opens, on this machine only, and Phone access shows why. Fix the cause and save again (or restart) to try it once more.
 - **Local network** (can be combined with either): not encrypted. In Docker with bridge networking the QR carries the container address, which phones cannot reach.
 
 Saving restarts OpenMausBot on a fixed port (8799 by default). Then pair the phone in OpenMausBot's **Settings, Phone & devices** and scan the QR inside the OpenMausBot app. Anyone who pairs reaches bots that run commands on this machine: pair only your own devices.

@@ -110,6 +110,8 @@ pub struct Supervisor {
     cli: Mutex<Option<Cli>>,
     /// The harness event session and the room watcher's stop flag.
     links: Mutex<Option<(Option<pom_mcp::Session>, Arc<AtomicBool>)>>,
+    /// Why the server runs without the phone access chosen (it failed to start with it).
+    access_failed: Mutex<Option<String>>,
 }
 
 impl Supervisor {
@@ -123,6 +125,7 @@ impl Supervisor {
             login: Arc::new(Login::default()),
             cli: Mutex::new(None),
             links: Mutex::new(None),
+            access_failed: Mutex::new(None),
         })
     }
 
@@ -197,6 +200,9 @@ impl Supervisor {
         reply["tunnel_account"] = json!(access::tunnel_account_saved(&data));
         reply["tailscale_installed"] = json!(access::tailscale_installed());
         reply["login"] = self.login.public();
+        if let Some(error) = self.access_failed.lock().unwrap().clone() {
+            reply["failed"] = json!(error);
+        }
         Ok(reply)
     }
 
@@ -358,8 +364,62 @@ impl Supervisor {
         };
 
         self.set("starting", "Starting OpenMausBot");
-        clear_foreign_lease(&data, &host_name());
         let access = Access::load(&base);
+        let port = match self.serve(&base, &data, &home, &access, gateway.as_ref()) {
+            Ok(port) => {
+                *self.access_failed.lock().unwrap() = None;
+                port
+            }
+            // Phone access is optional: a way in that fails (Tailscale not
+            // allowed, tunnel down, port taken) must not keep OpenMausBot
+            // closed. Start it on this machine only and say why.
+            Err(error) if access.exposed() => {
+                self.stop();
+                *self.access_failed.lock().unwrap() = Some(error);
+                self.serve(&base, &data, &home, &Access::default(), gateway.as_ref())?
+            }
+            Err(error) => return Err(error),
+        };
+        self.start_links(&base, &home, port, mcp);
+        let bridge = bridge::start(port).map_err(|_| "Cannot start the OpenMausBot bridge")?;
+        let (bridge_port, token) = (bridge.port, bridge.token.clone());
+        if let Some(running) = self.process.lock().unwrap().as_mut() {
+            running._bridge = Some(bridge);
+        }
+        let detail = if self.access_failed.lock().unwrap().is_some() {
+            "OpenMausBot is running; phone access failed (see Phone access)"
+        } else {
+            "OpenMausBot is running"
+        };
+        *self.status.lock().unwrap() = Status {
+            port: Some(bridge_port),
+            token: Some(token),
+            ..Status::new("ready", detail)
+        };
+        loop {
+            thread::sleep(Duration::from_secs(2));
+            if self.process.lock().unwrap().is_none() {
+                return Ok(());
+            }
+            if self.exited() {
+                self.process.lock().unwrap().take();
+                self.stop_links();
+                self.set("error", "OpenMausBot stopped; see server.log");
+                return Ok(());
+            }
+        }
+    }
+
+    /// Starts `serve` with this access and waits until it answers: its loopback port.
+    fn serve(
+        &self,
+        base: &Path,
+        data: &Path,
+        home: &Path,
+        access: &Access,
+        gateway: Option<&crate::context::Gateway>,
+    ) -> Result<u16, String> {
+        clear_foreign_lease(data, &host_name());
         let port = if access.exposed() {
             fixed_port(access.port, access.lan)?
         } else {
@@ -369,9 +429,9 @@ impl Supervisor {
         let log =
             fs::File::create(base.join("server.log")).map_err(|_| "Cannot open server log")?;
         let errors = log.try_clone().map_err(|_| "Cannot open server log")?;
-        let mut command = Command::new(installer::node_binary(&base));
+        let mut command = Command::new(installer::node_binary(base));
         command
-            .arg(installer::omb_cli(&base))
+            .arg(installer::omb_cli(base))
             .args([
                 "serve",
                 "--no-pair",
@@ -379,15 +439,15 @@ impl Supervisor {
                 &port.to_string(),
                 "--data-dir",
             ])
-            .arg(&data)
+            .arg(data)
             .args(access.serve_args())
-            .current_dir(&data);
-        installer::node_environment(&mut command, &base, &home);
+            .current_dir(data);
+        installer::node_environment(&mut command, base, home);
         command
-            .env("OMB_DATA_DIR", &data)
+            .env("OMB_DATA_DIR", data)
             .env("OMB_WEBHOOK_PORT", webhook.to_string())
             .env("OMB_SERVER_NAME", "POM");
-        if let Some(gateway) = &gateway {
+        if let Some(gateway) = gateway {
             command.env(installer::POM_KEY_ENV, &gateway.api_key);
         }
         command.stdin(Stdio::null()).stdout(log).stderr(errors);
@@ -413,29 +473,7 @@ impl Supervisor {
             }
             thread::sleep(Duration::from_millis(500));
         }
-        self.start_links(&base, &home, port, mcp);
-        let bridge = bridge::start(port).map_err(|_| "Cannot start the OpenMausBot bridge")?;
-        let (bridge_port, token) = (bridge.port, bridge.token.clone());
-        if let Some(running) = self.process.lock().unwrap().as_mut() {
-            running._bridge = Some(bridge);
-        }
-        *self.status.lock().unwrap() = Status {
-            port: Some(bridge_port),
-            token: Some(token),
-            ..Status::new("ready", "OpenMausBot is running")
-        };
-        loop {
-            thread::sleep(Duration::from_secs(2));
-            if self.process.lock().unwrap().is_none() {
-                return Ok(());
-            }
-            if self.exited() {
-                self.process.lock().unwrap().take();
-                self.stop_links();
-                self.set("error", "OpenMausBot stopped; see server.log");
-                return Ok(());
-            }
-        }
+        Ok(port)
     }
 
     fn exited(&self) -> bool {

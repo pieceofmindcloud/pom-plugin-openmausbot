@@ -10,6 +10,8 @@ type Access = {
   tunnel_account: boolean;
   tailscale_installed: boolean;
   login: { phase: LoginPhase; email?: string | null; error?: string | null };
+  /** The chosen access failed to start: OpenMausBot runs on this machine only. */
+  failed?: string;
 };
 
 const message = (reason: unknown) => (reason instanceof Error ? reason.message : String(reason));
@@ -83,6 +85,9 @@ export function PhoneAccess({ onClose, top = false }: { onClose: () => void; top
         <button type="button" className="pb-close" onClick={onClose} aria-label={t("access.close")}>×</button>
       </div>
       <p className="pb-muted">{t("access.intro")}</p>
+      {access?.failed ? (
+        <p className="pb-error" data-testid="access-failed">{t("access.failed", { error: access.failed })}</p>
+      ) : null}
 
       <fieldset className="pb-group">
         <legend>{t("access.way")}</legend>

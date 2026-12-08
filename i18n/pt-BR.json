@@ -17,7 +17,7 @@
   "access.way.tunnel": "Túnel MausBot",
   "access.way.tunnel.hint": "Um endereço HTTPS público e gratuito do OpenMausBot. Exige uma conta OpenMausBot; o tráfego passa pelos servidores deles.",
   "access.way.tailscale": "Tailscale",
-  "access.way.tailscale.hint": "Criptografado, só para aparelhos da sua tailnet. O Tailscale precisa estar instalado e logado nesta máquina e no celular.",
+  "access.way.tailscale.hint": "Criptografado, só para aparelhos da sua tailnet. O Tailscale precisa estar instalado e conectado nesta máquina e no celular; no Linux, libere uma vez com `sudo tailscale set --operator=$USER`. Se falhar, o OpenMausBot abre mesmo assim aqui.",
   "access.account.why": "O túnel exige esta máquina logada numa conta OpenMausBot. Enviamos um código de 8 dígitos por e-mail.",
   "access.account.email": "voce@exemplo.com",
   "access.account.send": "Enviar código",
@@ -32,5 +32,6 @@
   "access.port": "Porta",
   "access.save": "Salvar e reiniciar",
   "access.saved": "Salvo. O OpenMausBot está reiniciando com o novo acesso.",
-  "access.close": "Fechar"
+  "access.close": "Fechar",
+  "access.failed": "Este acesso não iniciou, então o OpenMausBot roda só nesta máquina: {error}"
 }
