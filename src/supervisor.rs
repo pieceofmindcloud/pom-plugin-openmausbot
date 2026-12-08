@@ -455,6 +455,17 @@ impl Supervisor {
         if let Some(gateway) = gateway {
             command.env(installer::POM_KEY_ENV, &gateway.api_key);
         }
+        // Chrome's own sandbox moves into a new user namespace; where the
+        // node cannot make one (a container's seccomp, the plugin host's
+        // sandbox), Chrome aborts at start and every bot loses its browser.
+        // There the browser runs without it, inside the container and the
+        // plugin host's sandbox, as OpenMausBot itself advises; an operator's
+        // own `OMB_BROWSER_SANDBOX` is left as set.
+        if std::env::var_os("OMB_BROWSER_SANDBOX").is_none()
+            && !user_namespaces_available(&installer::node_binary(base))
+        {
+            command.env("OMB_BROWSER_SANDBOX", "0");
+        }
         command.stdin(Stdio::null()).stdout(log).stderr(errors);
         own_process_group(&mut command);
         let child = command
@@ -544,6 +555,37 @@ impl Supervisor {
 impl Drop for Supervisor {
     fn drop(&mut self) {
         self.stop();
+    }
+}
+
+/// Whether a process started here can move into a new user namespace, as
+/// Chrome's sandbox does: `program` (any binary, run with `--version`) is
+/// started after `unshare(CLONE_NEWUSER)` in the child. Only Linux has the
+/// question; elsewhere the answer is yes.
+fn user_namespaces_available(program: &Path) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::process::CommandExt;
+        let mut probe = Command::new(program);
+        probe
+            .arg("--version")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        unsafe {
+            probe.pre_exec(|| {
+                if libc::unshare(libc::CLONE_NEWUSER) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        probe.status().is_ok_and(|status| status.success())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = program;
+        true
     }
 }
 
@@ -744,6 +786,29 @@ fn clear_foreign_lease(data: &Path, host: &str) {
 
 #[cfg(test)]
 mod tests {
+
+    /// A probe that cannot run answers "no namespaces", so the browser is
+    /// never left with a sandbox that cannot start; a probe that runs agrees
+    /// with whether this process may unshare at all.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_user_namespace_probe_runs_a_program() {
+        assert!(!user_namespaces_available(Path::new(
+            "/nonexistent/program"
+        )));
+        let sh = Path::new("/bin/sh");
+        if sh.exists() {
+            let direct = Command::new("unshare")
+                .args(["-U", "true"])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .map(|s| s.success());
+            if let Ok(expected) = direct {
+                assert_eq!(user_namespaces_available(sh), expected);
+            }
+        }
+    }
     use super::*;
     const SECOND: Duration = Duration::from_secs(1);
 
