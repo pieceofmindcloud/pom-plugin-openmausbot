@@ -245,6 +245,11 @@ impl Supervisor {
         self.cli.lock().unwrap().clone()
     }
 
+    /// The node's loopback plugin API, where finished jobs are published.
+    pub fn host_api(&self) -> Option<crate::context::HostApi> {
+        self.context.lock().unwrap().host_api.clone()
+    }
+
     /// The CLI, the harness event session and the room watcher, once the
     /// server answers on `port`.
     fn start_links(&self, base: &Path, home: &Path, port: u16, mcp: Option<(String, String)>) {

@@ -61,7 +61,7 @@
       },
       {
         "name": "run",
-        "description": "Give a bot one job in a new conversation and return at once with run_id for wait_run.",
+        "description": "Give a bot one job in a new conversation and return at once with run_id. When the job ends this conversation receives the event run.finished (or run.needs_input, run.failed) with run_id, bot, status and the bot's reply in output: tell the person then, no need to wait.",
         "input_schema": {
           "type": "object",
           "properties": {
@@ -104,7 +104,7 @@
       },
       {
         "name": "wait_run",
-        "description": "Wait up to 6 s for a job started by run. status is done, needs_input or failed, or running with the run_id: call again.",
+        "description": "Check a job started by run: status is done, needs_input or failed with the bot's reply in output, or running. A running job is announced by an event when it ends, so there is no need to call this again.",
         "input_schema": {
           "type": "object",
           "properties": {

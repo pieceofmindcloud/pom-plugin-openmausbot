@@ -20,6 +20,7 @@ mod bridge;
 mod context;
 mod installer;
 mod pom_mcp;
+mod runs;
 mod supervisor;
 mod tools;
 
@@ -103,6 +104,7 @@ impl Plugin {
             // The MCP tools of `release/manifest.json`, called through the node.
             "rpc.tools.call" => tools::call(
                 self.supervisor.cli().as_ref(),
+                self.supervisor.host_api().as_ref(),
                 request["params"]["name"].as_str().unwrap_or_default(),
                 &request["params"]["arguments"],
             ),

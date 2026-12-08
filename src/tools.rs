@@ -7,6 +7,7 @@
 //! environment as the server (`TMPDIR` kept) and `OMB_PORT` naming the
 //! server's loopback port; OpenMausBot trusts its owner on loopback.
 
+use crate::context::HostApi;
 use serde_json::{json, Value};
 use std::ffi::OsString;
 use std::path::PathBuf;
@@ -14,13 +15,16 @@ use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::time::Duration;
 
-/// The node gives a tool call 10 s and the plugin host serves one request
-/// at a time, so `wait_run` waits at most `MAX_CLI_WAIT_S` (its default).
-/// Every CLI child (its whole process group) is killed after this, inside
-/// the node's 10 s.
-const CLI_TIMEOUT: Duration = Duration::from_secs(8);
-/// `wait --timeout` stays under the kill, so the CLI can answer "running".
-const MAX_CLI_WAIT_S: u64 = 6;
+/// The plugin host serves one request at a time and the node gives every
+/// other call of this plugin (its screen's included) 3 s, so no tool may hold
+/// it long: a verb answers in a fraction of a second, and every CLI child (its
+/// whole process group) is killed after this. A job is waited for on a thread
+/// of its own instead (`crate::runs`), which publishes how it ended.
+const CLI_TIMEOUT: Duration = Duration::from_secs(3);
+/// `wait --timeout` of `wait_run`, well under the kill.
+const MAX_CLI_WAIT_S: u64 = 1;
+/// What a job still running answers: the Chat hears the end as an event.
+const RUNNING_NOTE: &str = "OpenMausBot publishes run.finished (or run.needs_input, run.failed) with this run_id when the job ends: no need to keep calling wait_run";
 const TIMED_OUT: &str = "openmausbot did not answer within";
 
 /// How to run OpenMausBot's CLI.
@@ -35,6 +39,11 @@ pub struct Cli {
 impl Cli {
     /// Runs one verb with `--json` and returns its JSON document and exit code.
     pub fn run(&self, args: &[&str]) -> Result<(Value, i32), String> {
+        self.run_for(args, CLI_TIMEOUT)
+    }
+
+    /// `run` with its own kill deadline, for the job watcher off the IPC.
+    pub fn run_for(&self, args: &[&str], timeout: Duration) -> Result<(Value, i32), String> {
         let mut command = Command::new(&self.program);
         command
             .args(&self.prefix)
@@ -64,7 +73,7 @@ impl Cli {
         std::thread::spawn(move || {
             let _ = sender.send(child.wait_with_output());
         });
-        let output = match receiver.recv_timeout(CLI_TIMEOUT) {
+        let output = match receiver.recv_timeout(timeout) {
             Ok(output) => output.map_err(|error| error.to_string())?,
             Err(_) => {
                 #[cfg(unix)]
@@ -78,10 +87,7 @@ impl Cli {
                     .stdout(Stdio::null())
                     .stderr(Stdio::null())
                     .status();
-                return Err(format!(
-                    "{TIMED_OUT} {} s; try again",
-                    CLI_TIMEOUT.as_secs()
-                ));
+                return Err(format!("{TIMED_OUT} {} s; try again", timeout.as_secs()));
             }
         };
         let code = output.status.code().unwrap_or(1);
@@ -139,7 +145,14 @@ fn verb(run: Runner, args: &[&str]) -> Value {
 }
 
 /// `rpc.tools.call`: `{content, is_error}`; an unknown tool is an error of the call.
-pub fn call(cli: Option<&Cli>, name: &str, arguments: &Value) -> Result<Value, String> {
+/// With the node's `host` a job `run` starts is watched until it ends
+/// (`crate::runs`).
+pub fn call(
+    cli: Option<&Cli>,
+    host: Option<&HostApi>,
+    name: &str,
+    arguments: &Value,
+) -> Result<Value, String> {
     if !matches!(
         name,
         "list_bots" | "list_rooms" | "send" | "run" | "read_room" | "wait_run" | "set_model"
@@ -152,7 +165,22 @@ pub fn call(cli: Option<&Cli>, name: &str, arguments: &Value) -> Result<Value, S
             true,
         ));
     };
-    call_with(&|args: &[&str]| cli.run(args), name, arguments)
+    let answer = call_with(&|args: &[&str]| cli.run(args), name, arguments)?;
+    if let (Some(host), "run", Some(run_id)) = (host, name, started_run(&answer)) {
+        let bot = arguments["bot"].as_str().unwrap_or_default().to_string();
+        crate::runs::watch(cli.clone(), host.clone(), run_id, bot);
+    }
+    Ok(answer)
+}
+
+/// The `run_id` of a successful `run` answer.
+fn started_run(answer: &Value) -> Option<String> {
+    if answer["is_error"] != false {
+        return None;
+    }
+    let text = answer["content"][0]["text"].as_str()?;
+    let value: Value = serde_json::from_str(text).ok()?;
+    value["run_id"].as_str().map(str::to_string)
 }
 
 /// What runs one CLI verb: `Cli::run` in production, a stand-in in tests.
@@ -194,7 +222,8 @@ fn tool(cli: Runner, name: &str, arguments: &Value) -> Result<Value, String> {
             match (code, thread) {
                 (0, Some(thread)) => {
                     let since = value["since"].as_i64().unwrap_or(0);
-                    reply(json!({"run_id": format!("{thread}:{since}")}), false)
+                    let run_id = format!("{thread}:{since}");
+                    reply(json!({"run_id": run_id, "note": RUNNING_NOTE}), false)
                 }
                 _ => reply(value, true),
             }
@@ -205,12 +234,22 @@ fn tool(cli: Runner, name: &str, arguments: &Value) -> Result<Value, String> {
                 .rsplit_once(':')
                 .filter(|(thread, since)| safe_name(thread) && since.parse::<i64>().is_ok())
                 .ok_or("`run_id` is not one `run` returned")?;
+            // A watched job that ended answers at once.
+            if let Some(outcome) = crate::runs::outcome(run_id) {
+                let failed = outcome["status"] == "failed";
+                return Ok(reply(outcome, failed));
+            }
             let seconds = arguments["timeout_s"]
                 .as_u64()
                 .unwrap_or(MAX_CLI_WAIT_S)
                 .clamp(1, MAX_CLI_WAIT_S);
             let timeout = format!("{seconds}s");
-            let running = || reply(json!({"status": "running", "run_id": run_id}), false);
+            let running = || {
+                reply(
+                    json!({"status": "running", "run_id": run_id, "note": RUNNING_NOTE}),
+                    false,
+                )
+            };
             let outcome = cli(&[
                 "wait",
                 "--thread",
@@ -227,12 +266,7 @@ fn tool(cli: Runner, name: &str, arguments: &Value) -> Result<Value, String> {
                 other => other?,
             };
             // 0 done, 3 needs an answer, 4 still running: answers, not failures.
-            let state = match code {
-                0 => "done",
-                3 => "needs_input",
-                4 => "running",
-                _ => "failed",
-            };
+            let state = crate::runs::state_of(code);
             if state == "running" {
                 return Ok(running());
             }
@@ -358,6 +392,7 @@ pub mod tests {
         let cli = fake_cli(&directory, r#"{"ok": true, "threadId": "t1"}"#);
         let answer = call(
             Some(&cli),
+            None,
             "send",
             &json!({"bot": "Ada", "text": "hello there"}),
         )
@@ -370,6 +405,7 @@ pub mod tests {
 
         call(
             Some(&cli),
+            None,
             "send",
             &json!({"bot": "Ada", "text": "hi", "room": "Launch"}),
         )
@@ -388,6 +424,7 @@ pub mod tests {
         );
         let answer = call(
             Some(&cli),
+            None,
             "run",
             &json!({"bot": "Ada", "task": "build it"}),
         )
@@ -399,6 +436,7 @@ pub mod tests {
 
         call(
             Some(&cli),
+            None,
             "wait_run",
             &json!({"run_id": "th-9:1234", "timeout_s": 500}),
         )
@@ -406,7 +444,7 @@ pub mod tests {
         let args = fs::read_to_string(directory.join("args")).unwrap();
         assert_eq!(
             args,
-            "wait\n--thread\nth-9\n--since\n1234\n--timeout\n6s\n--on-input\nexit\n--json\n"
+            "wait\n--thread\nth-9\n--since\n1234\n--timeout\n1s\n--on-input\nexit\n--json\n"
         );
     }
 
@@ -420,11 +458,14 @@ pub mod tests {
             .unwrap()
             .replace("\nEOF\n", "\nEOF\nexit 4\n");
         fs::write(&script, body).unwrap();
-        let answer = call(Some(&cli), "wait_run", &json!({"run_id": "th-1:5"})).unwrap();
+        let answer = call(Some(&cli), None, "wait_run", &json!({"run_id": "th-1:5"})).unwrap();
         assert_eq!(answer["is_error"], false);
         let text: Value =
             serde_json::from_str(answer["content"][0]["text"].as_str().unwrap()).unwrap();
-        assert_eq!(text, json!({"status": "running", "run_id": "th-1:5"}));
+        assert_eq!(
+            text,
+            json!({"status": "running", "run_id": "th-1:5", "note": RUNNING_NOTE})
+        );
     }
 
     #[cfg(unix)]
@@ -435,13 +476,13 @@ pub mod tests {
         let script = directory.join("openmausbot");
         fs::write(&script, "#!/bin/sh\nexec sleep 30\n").unwrap();
         let started = std::time::Instant::now();
-        let answer = call(Some(&cli), "list_bots", &json!({})).unwrap();
+        let answer = call(Some(&cli), None, "list_bots", &json!({})).unwrap();
         assert!(started.elapsed() < Duration::from_secs(10));
         assert_eq!(answer["is_error"], true);
         assert!(answer["content"][0]["text"]
             .as_str()
             .unwrap()
-            .contains("within 8 s"));
+            .contains("within 3 s"));
     }
 
     #[cfg(unix)]
@@ -450,11 +491,14 @@ pub mod tests {
         let directory = temp("slow-wait");
         let cli = fake_cli(&directory, "{}");
         fs::write(directory.join("openmausbot"), "#!/bin/sh\nexec sleep 30\n").unwrap();
-        let answer = call(Some(&cli), "wait_run", &json!({"run_id": "th-1:5"})).unwrap();
+        let answer = call(Some(&cli), None, "wait_run", &json!({"run_id": "th-1:5"})).unwrap();
         assert_eq!(answer["is_error"], false);
         let text: Value =
             serde_json::from_str(answer["content"][0]["text"].as_str().unwrap()).unwrap();
-        assert_eq!(text, json!({"status": "running", "run_id": "th-1:5"}));
+        assert_eq!(
+            text,
+            json!({"status": "running", "run_id": "th-1:5", "note": RUNNING_NOTE})
+        );
     }
 
     #[test]
@@ -485,8 +529,8 @@ pub mod tests {
 
     #[test]
     fn unknown_tools_fail_and_missing_arguments_are_tool_errors() {
-        assert!(call(None, "nope", &json!({})).is_err());
-        let not_running = call(None, "list_bots", &json!({})).unwrap();
+        assert!(call(None, None, "nope", &json!({})).is_err());
+        let not_running = call(None, None, "list_bots", &json!({})).unwrap();
         assert_eq!(not_running["is_error"], true);
         let run = |_: &[&str]| Ok((json!({}), 0));
         let missing = call_with(&run, "send", &json!({"bot": "Ada"})).unwrap();
@@ -536,7 +580,10 @@ pub mod tests {
             Ok((json!({"threadId": "th-9", "since": 1234}), 0)),
         );
         assert_eq!(args, ["run", "Ada", "--text", "build", "--wait", "none"]);
-        assert_eq!(answer_json(&answer), json!({"run_id": "th-9:1234"}));
+        assert_eq!(
+            answer_json(&answer),
+            json!({"run_id": "th-9:1234", "note": RUNNING_NOTE})
+        );
         let (answer, args) = with_stand_in(
             "read_room",
             json!({"room": "Launch", "since": "a"}),
@@ -592,17 +639,17 @@ pub mod tests {
                 "--since",
                 "5",
                 "--timeout",
-                "6s",
+                "1s",
                 "--on-input",
                 "exit"
             ]
         );
         assert_eq!(answer_json(&answer)["status"], "done");
-        let running = json!({"status": "running", "run_id": "th-1:5"});
+        let running = json!({"status": "running", "run_id": "th-1:5", "note": RUNNING_NOTE});
         let (answer, _) =
             with_stand_in("wait_run", json!({"run_id": "th-1:5"}), Ok((json!({}), 4)));
         assert_eq!(answer_json(&answer), running);
-        let killed = Err(format!("{TIMED_OUT} 8 s; try again"));
+        let killed = Err(format!("{TIMED_OUT} 3 s; try again"));
         let (answer, _) = with_stand_in("wait_run", json!({"run_id": "th-1:5"}), killed);
         assert_eq!(answer["is_error"], false);
         assert_eq!(answer_json(&answer), running);
@@ -634,7 +681,7 @@ pub mod tests {
         let started = std::time::Instant::now();
         let error = cli.run(&["bots", "list"]).unwrap_err();
         assert!(started.elapsed() < Duration::from_secs(10));
-        assert!(error.contains("within 8 s"), "{error}");
+        assert!(error.contains("within 3 s"), "{error}");
     }
 
     #[test]
