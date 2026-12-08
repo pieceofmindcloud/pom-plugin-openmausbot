@@ -11,6 +11,8 @@ type Status = {
   mode?: "install" | "update";
 };
 const URL = "/api/ui/plugins/openmausbot/proxy/";
+/** Status reads failing in a row before the screen shows the error (about 7 s). */
+const STATUS_FAILURES_TOLERATED = 3;
 
 /**
  * The OpenMausBot web app, behind POM's own loader and installer (host version 7).
@@ -33,9 +35,24 @@ export function Main() {
   // The app was on screen, so a later error means it stopped.
   const opened = useRef(false);
 
+  // Status reads that failed in a row. The plugin host answers one call at a
+  // time, so a read can time out behind a slow call while the app is fine:
+  // one failure must not tear the app down (it reloaded, as if restarting).
+  const failures = useRef(0);
   const load = useCallback(() => {
-    rpc<Status>("status").then(setStatus, (reason: unknown) =>
-      setStatus({ status: "error", detail: reason instanceof Error ? reason.message : String(reason) }),
+    rpc<Status>("status").then(
+      (next) => {
+        failures.current = 0;
+        setStatus(next);
+      },
+      (reason: unknown) => {
+        failures.current += 1;
+        setStatus((current) =>
+          current && current.status !== "error" && failures.current < STATUS_FAILURES_TOLERATED
+            ? current
+            : { status: "error", detail: reason instanceof Error ? reason.message : String(reason) },
+        );
+      },
     );
   }, []);
   const install = useCallback(() => {
