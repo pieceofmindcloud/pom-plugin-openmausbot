@@ -1,12 +1,14 @@
-//! OpenMausBot to the harness plugin and back, over the node's MCP server.
+//! OpenMausBot to the coding-agent plugins and back, over the node's MCP server.
 //!
-//! The bots call the `harness.*` tools through the `pom` MCP connector the
-//! installer writes into OpenMausBot's config (`installer::register_pom_mcp`).
-//! This module keeps one more MCP session of its own on `/mcp?plugins=harness`
-//! (rmcp client, streamable HTTP) only to hear the harness events
-//! (`notifications/message` with `data: {plugin: "harness", type, payload}`)
-//! and posts `agent.finished`, `agent.needs_input` and `agent.failed` into
-//! the room that started that agent.
+//! The bots call the `harness.*` and `deepseek_harness.*` tools through the
+//! `pom` MCP connector the installer writes into OpenMausBot's config
+//! (`installer::register_pom_mcp`). This module keeps one more MCP session of
+//! its own on `/mcp?plugins=harness,deepseek_harness` (rmcp client,
+//! streamable HTTP; the node skips a plugin that is not installed) only to
+//! hear their events (`notifications/message` with `data: {plugin, type,
+//! payload}`) and posts `agent.finished`, `agent.needs_input` and
+//! `agent.failed` into the room that started that agent, marked with the
+//! plugin (`[harness]`, `[deepseek]`).
 //!
 //! Which room started an agent: the bots' calls go to the node directly, so
 //! this plugin does not see them. A bot names the agent `#<room> ...` (the
@@ -40,6 +42,9 @@ use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
 
 const RELAYED: [&str; 3] = ["agent.finished", "agent.needs_input", "agent.failed"];
+/// The plugins whose agent events reach the rooms, with the room's mark for each.
+pub const AGENT_PLUGINS: [(&str, &str); 2] =
+    [("harness", "harness"), ("deepseek_harness", "deepseek")];
 const RETRY: Duration = Duration::from_secs(5);
 
 /// `agent -> room`, persisted as one JSON object.
@@ -106,8 +111,8 @@ pub fn room_for(rooms: &RoomMap, payload: &Value) -> Option<String> {
     Some(room)
 }
 
-/// What the room reads for one harness event.
-fn room_text(kind: &str, payload: &Value) -> String {
+/// What the room reads for one agent event of the plugin marked `mark`.
+fn room_text(mark: &str, kind: &str, payload: &Value) -> String {
     let who = payload["name"]
         .as_str()
         .filter(|name| !name.is_empty())
@@ -120,9 +125,9 @@ fn room_text(kind: &str, payload: &Value) -> String {
         _ => "failed",
     };
     if summary.is_empty() {
-        format!("[harness] {who} {what}.")
+        format!("[{mark}] {who} {what}.")
     } else {
-        format!("[harness] {who} {what}: {summary}")
+        format!("[{mark}] {who} {what}: {summary}")
     }
 }
 
@@ -133,15 +138,14 @@ pub fn relay_event(
     rooms: &RoomMap,
     post: &dyn Fn(&str, &str) -> Result<(), String>,
 ) -> Option<String> {
-    if data["plugin"] != "harness" {
-        return None;
-    }
+    let plugin = data["plugin"].as_str()?;
+    let (_, mark) = AGENT_PLUGINS.iter().find(|(code, _)| *code == plugin)?;
     let kind = data["type"].as_str()?;
     if !RELAYED.contains(&kind) {
         return None;
     }
     let room = room_for(rooms, &data["payload"])?;
-    post(&room, &room_text(kind, &data["payload"])).ok()?;
+    post(&room, &room_text(mark, kind, &data["payload"])).ok()?;
     Some(room)
 }
 
@@ -427,6 +431,33 @@ mod tests {
                 "[harness] fixer finished: tests pass".to_owned()
             )
         );
+    }
+
+    #[test]
+    fn a_deepseek_event_is_posted_with_its_mark() {
+        let dir = std::env::temp_dir().join(format!("omb-ds-rooms-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let rooms = RoomMap::new(dir.join("agent-rooms.json"));
+        let posted = std::cell::RefCell::new(Vec::new());
+        let post = |room: &str, text: &str| {
+            posted.borrow_mut().push((room.to_owned(), text.to_owned()));
+            Ok(())
+        };
+        let data = json!({"plugin": "deepseek_harness", "type": "agent.finished",
+            "payload": {"agent": "session-1", "name": "#engenharia fix", "summary": "tests pass"}});
+        assert_eq!(
+            relay_event(&data, &rooms, &post).as_deref(),
+            Some("engenharia")
+        );
+        assert_eq!(
+            posted.borrow()[0],
+            (
+                "engenharia".to_owned(),
+                "[deepseek] #engenharia fix finished: tests pass".to_owned()
+            )
+        );
+        let other = json!({"plugin": "logs", "type": "agent.finished", "payload": data["payload"]});
+        assert_eq!(relay_event(&other, &rooms, &post), None);
     }
 
     #[test]

@@ -359,7 +359,7 @@ impl Supervisor {
         let mcp = match (&gateway, node_mcp) {
             (Some(_), Some(mcp)) => {
                 installer::register_pom_mcp(&data, &mcp.url, &mcp.api_key)?;
-                // The event session opens `harness` explicitly.
+                // The event session opens the coding-agent plugins explicitly.
                 Some((installer::pom_harness_mcp_url(&mcp.url), mcp.api_key))
             }
             _ => {

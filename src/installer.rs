@@ -510,10 +510,19 @@ pub fn register_pom(data: &Path, base_url: &str, served: Option<&[String]>) -> R
 /// The name of the node's MCP server among OpenMausBot's `mcpServers`.
 pub const POM_MCP_SERVER: &str = "pom";
 
-/// The node's MCP endpoint with the harness plugin opened at `initialize`,
-/// for the event relay session only (it needs the harness events).
+/// The node's MCP endpoint with the coding-agent plugins opened at
+/// `initialize`, for the event relay session only (it needs their events;
+/// the node skips one that is not installed).
 pub fn pom_harness_mcp_url(mcp_url: &str) -> String {
-    format!("{}?plugins=harness", mcp_url.trim_end_matches('/'))
+    let plugins: Vec<&str> = crate::pom_mcp::AGENT_PLUGINS
+        .iter()
+        .map(|(code, _)| *code)
+        .collect();
+    format!(
+        "{}?plugins={}",
+        mcp_url.trim_end_matches('/'),
+        plugins.join(",")
+    )
 }
 
 /// Adds or refreshes `mcpServers.pom` (streamable HTTP, the node's
@@ -643,7 +652,7 @@ mod tests {
         let url = "http://127.0.0.1:8080/mcp";
         assert_eq!(
             pom_harness_mcp_url(url),
-            "http://127.0.0.1:8080/mcp?plugins=harness"
+            "http://127.0.0.1:8080/mcp?plugins=harness,deepseek_harness"
         );
         register_pom_mcp(&data, url, "pom-key-1").unwrap();
         let config: Value =

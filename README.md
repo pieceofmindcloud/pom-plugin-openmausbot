@@ -17,7 +17,7 @@ guide: `docs/getting-started.md`; agent notes: `AGENTS.md`.
 | `src/installer.rs` | pinned Node.js download, `npm ci` from `runtime/`, POM engine and the `pom` MCP server in OpenMausBot's config |
 | `src/supervisor.rs` | background install, the server process group, status for the screen, admin MCP server settings and the POM MCP links |
 | `src/tools.rs` | `rpc.tools.call`: the MCP tools of `release/manifest.json` over OpenMausBot's headless CLI |
-| `src/pom_mcp.rs` | rmcp client session on the node's `/mcp?plugins=harness` (event relay only; the bots' connector is the plain `/mcp`), harness events into rooms, `room.message` to the node |
+| `src/pom_mcp.rs` | rmcp client session on the node's `/mcp?plugins=harness,deepseek_harness` (event relay only; the bots' connector is the plain `/mcp`), the agent events of both plugins into rooms (`[harness]`, `[deepseek]`), `room.message` to the node |
 | `src/bridge.rs` | authenticated loopback bridge that mounts the web app under the POM proxy |
 | `runtime/` | `package.json` and lockfile of the pinned `openmausbot` package |
 | `ui/manifest.json` | `pom-plugin-ui/v1`: menu, routes, screens, i18n, docs, assets |
