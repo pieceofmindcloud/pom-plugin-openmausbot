@@ -195,7 +195,7 @@ fn verb(run: Runner, args: &[&str]) -> Value {
 /// With the node's `host` a job `run` starts is watched until it ends
 /// (`crate::runs`).
 pub fn call(
-    cli: Option<&Cli>,
+    cli: Result<&Cli, &str>,
     host: Option<&HostApi>,
     name: &str,
     arguments: &Value,
@@ -206,11 +206,9 @@ pub fn call(
     ) {
         return Err(format!("unknown tool: {name}"));
     }
-    let Some(cli) = cli else {
-        return Ok(reply(
-            json!("OpenMausBot is not running yet: open it in POM first"),
-            true,
-        ));
+    let cli = match cli {
+        Ok(cli) => cli,
+        Err(why) => return Ok(reply(json!(why), true)),
     };
     let server = |method: &str, path: &str, body: Option<&Value>| cli.api(method, path, body);
     // without the server's port (an older setup) `send` stays on the CLI
@@ -521,7 +519,7 @@ pub mod tests {
         let directory = temp("send");
         let cli = fake_cli(&directory, r#"{"ok": true, "threadId": "t1"}"#);
         let answer = call(
-            Some(&cli),
+            Ok(&cli),
             None,
             "send",
             &json!({"bot": "Ada", "text": "hello there"}),
@@ -534,7 +532,7 @@ pub mod tests {
         assert!(env.contains("TMPDIR="), "{env}");
 
         call(
-            Some(&cli),
+            Ok(&cli),
             None,
             "send",
             &json!({"bot": "Ada", "text": "hi", "room": "Launch"}),
@@ -553,7 +551,7 @@ pub mod tests {
             r#"{"ok": true, "threadId": "th-9", "since": 1234}"#,
         );
         let answer = call(
-            Some(&cli),
+            Ok(&cli),
             None,
             "run",
             &json!({"bot": "Ada", "task": "build it"}),
@@ -565,7 +563,7 @@ pub mod tests {
         assert_eq!(args, "run\nAda\n--text\nbuild it\n--wait\nnone\n--json\n");
 
         call(
-            Some(&cli),
+            Ok(&cli),
             None,
             "wait_run",
             &json!({"run_id": "th-9:1234", "timeout_s": 500}),
@@ -588,7 +586,7 @@ pub mod tests {
             .unwrap()
             .replace("\nEOF\n", "\nEOF\nexit 4\n");
         fs::write(&script, body).unwrap();
-        let answer = call(Some(&cli), None, "wait_run", &json!({"run_id": "th-1:5"})).unwrap();
+        let answer = call(Ok(&cli), None, "wait_run", &json!({"run_id": "th-1:5"})).unwrap();
         assert_eq!(answer["is_error"], false);
         let text: Value =
             serde_json::from_str(answer["content"][0]["text"].as_str().unwrap()).unwrap();
@@ -606,7 +604,7 @@ pub mod tests {
         let script = directory.join("openmausbot");
         fs::write(&script, "#!/bin/sh\nexec sleep 30\n").unwrap();
         let started = std::time::Instant::now();
-        let answer = call(Some(&cli), None, "list_bots", &json!({})).unwrap();
+        let answer = call(Ok(&cli), None, "list_bots", &json!({})).unwrap();
         assert!(started.elapsed() < Duration::from_secs(10));
         assert_eq!(answer["is_error"], true);
         assert!(answer["content"][0]["text"]
@@ -621,7 +619,7 @@ pub mod tests {
         let directory = temp("slow-wait");
         let cli = fake_cli(&directory, "{}");
         fs::write(directory.join("openmausbot"), "#!/bin/sh\nexec sleep 30\n").unwrap();
-        let answer = call(Some(&cli), None, "wait_run", &json!({"run_id": "th-1:5"})).unwrap();
+        let answer = call(Ok(&cli), None, "wait_run", &json!({"run_id": "th-1:5"})).unwrap();
         assert_eq!(answer["is_error"], false);
         let text: Value =
             serde_json::from_str(answer["content"][0]["text"].as_str().unwrap()).unwrap();
@@ -659,9 +657,10 @@ pub mod tests {
 
     #[test]
     fn unknown_tools_fail_and_missing_arguments_are_tool_errors() {
-        assert!(call(None, None, "nope", &json!({})).is_err());
-        let not_running = call(None, None, "list_bots", &json!({})).unwrap();
+        assert!(call(Err("down"), None, "nope", &json!({})).is_err());
+        let not_running = call(Err("starting"), None, "list_bots", &json!({})).unwrap();
         assert_eq!(not_running["is_error"], true);
+        assert_eq!(not_running["content"][0]["text"], "starting");
         let run = |_: &[&str]| Ok((json!({}), 0));
         let missing = call_with(&run, "send", &json!({"bot": "Ada"})).unwrap();
         assert_eq!(missing["is_error"], true);

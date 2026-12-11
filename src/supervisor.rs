@@ -245,6 +245,39 @@ impl Supervisor {
         self.cli.lock().unwrap().clone()
     }
 
+    /// The CLI for a tool call, waiting up to `wait` for a server that is
+    /// starting. The host starts on demand, so the first call often arrives
+    /// while the server is still coming up (it used to fail at once and the
+    /// Chat gave up). An installed server that is not running is launched
+    /// here. Without the CLI in time, the error tells the agent what to do.
+    pub fn cli_within(self: &Arc<Self>, wait: Duration) -> Result<Cli, String> {
+        if let Some(cli) = self.cli() {
+            return Ok(cli);
+        }
+        let installed = plugin_directory().is_ok_and(|base| base.join(".installed").exists());
+        if installed && !matches!(self.status().phase.as_str(), "starting" | "installing") {
+            self.launch();
+        }
+        let deadline = Instant::now() + wait;
+        while Instant::now() < deadline {
+            if let Some(cli) = self.cli() {
+                return Ok(cli);
+            }
+            if !matches!(
+                self.status().phase.as_str(),
+                "starting" | "installing" | "ready"
+            ) {
+                break;
+            }
+            thread::sleep(Duration::from_millis(200));
+        }
+        if let Some(cli) = self.cli() {
+            return Ok(cli);
+        }
+        let status = self.status();
+        Err(not_ready_message(&status.phase, &status.detail, installed))
+    }
+
     /// The node's loopback plugin API, where finished jobs are published.
     pub fn host_api(&self) -> Option<crate::context::HostApi> {
         self.context.lock().unwrap().host_api.clone()
@@ -784,6 +817,21 @@ fn clear_foreign_lease(data: &Path, host: &str) {
     let _ = fs::remove_file(path);
 }
 
+/// What a tool call answers when the server is not up in time.
+fn not_ready_message(phase: &str, detail: &str, installed: bool) -> String {
+    match phase {
+        "installing" => format!(
+            "OpenMausBot is still installing ({detail}): call the same tool again in a minute"
+        ),
+        "starting" | "ready" => {
+            "OpenMausBot is starting: call the same tool again in a few seconds".into()
+        }
+        "error" => format!("OpenMausBot failed to start: {detail}. Open it in POM to see why"),
+        _ if !installed => "OpenMausBot is not installed yet: open it in POM to install it".into(),
+        _ => "OpenMausBot is starting: call the same tool again in a few seconds".into(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
 
@@ -838,6 +886,14 @@ mod tests {
             "starting"
         );
         assert_eq!(Status::new("error", "boom").upstream()["error"], "boom");
+    }
+
+    #[test]
+    fn a_tool_call_without_the_server_says_what_to_do() {
+        assert!(not_ready_message("starting", "x", true).contains("again in a few seconds"));
+        assert!(not_ready_message("installing", "npm", true).contains("again in a minute"));
+        assert!(not_ready_message("error", "boom", true).contains("boom"));
+        assert!(not_ready_message("waiting", "x", false).contains("not installed"));
     }
 
     #[test]

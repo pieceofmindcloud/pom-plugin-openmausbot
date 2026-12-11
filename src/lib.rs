@@ -31,6 +31,8 @@ use std::sync::Arc;
 use supervisor::Supervisor;
 
 pub const PLUGIN_CODE: &str = "openmausbot";
+/// How long a tool call waits for a server that is starting (the node allows 10 s).
+const TOOL_START_WAIT: std::time::Duration = std::time::Duration::from_secs(8);
 const UI_MANIFEST: &str = include_str!("../ui/manifest.json");
 
 include!(concat!(env!("OUT_DIR"), "/ui_assets.rs"));
@@ -102,12 +104,17 @@ impl Plugin {
                 .supervisor
                 .login_start(request["params"]["email"].as_str().unwrap_or_default()),
             // The MCP tools of `release/manifest.json`, called through the node.
-            "rpc.tools.call" => tools::call(
-                self.supervisor.cli().as_ref(),
-                self.supervisor.host_api().as_ref(),
-                request["params"]["name"].as_str().unwrap_or_default(),
-                &request["params"]["arguments"],
-            ),
+            // The node gives a tool call 10 s; a server still starting gets
+            // most of it before the call answers "call again".
+            "rpc.tools.call" => {
+                let cli = self.supervisor.cli_within(TOOL_START_WAIT);
+                tools::call(
+                    cli.as_ref().map_err(String::as_str),
+                    self.supervisor.host_api().as_ref(),
+                    request["params"]["name"].as_str().unwrap_or_default(),
+                    &request["params"]["arguments"],
+                )
+            }
             "rpc.account.code" => self
                 .supervisor
                 .login_code(request["params"]["code"].as_str().unwrap_or_default()),
