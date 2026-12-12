@@ -844,8 +844,10 @@ mod tests {
         assert!(!user_namespaces_available(Path::new(
             "/nonexistent/program"
         )));
-        let sh = Path::new("/bin/sh");
-        if sh.exists() {
+        // A program that answers `--version` with success: Ubuntu's `sh` (dash)
+        // refuses the flag, so it would read as "no namespaces" everywhere.
+        let program = Path::new("/bin/true");
+        if program.exists() {
             let direct = Command::new("unshare")
                 .args(["-U", "true"])
                 .stdout(Stdio::null())
@@ -853,7 +855,7 @@ mod tests {
                 .status()
                 .map(|s| s.success());
             if let Ok(expected) = direct {
-                assert_eq!(user_namespaces_available(sh), expected);
+                assert_eq!(user_namespaces_available(program), expected);
             }
         }
     }
