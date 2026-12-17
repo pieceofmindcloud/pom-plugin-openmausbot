@@ -8,7 +8,8 @@
   "sandbox": {
     "network": "internet",
     "listen": "loopback",
-    "gpu": false
+    "gpu": false,
+    "mcp": true
   },
   "tools": {
     "summary": "Talk to a team of AI bots in OpenMausBot rooms.",
